@@ -1,3 +1,5 @@
+import { PIECE_TYPE, joinPieces, msOf } from "@/voice/wav";
+
 /**
  * What was said to Filly lately, kept in this browser only, so it can be played
  * or used again. It is a convenience: where the browser has no room for it or
@@ -7,7 +9,7 @@
 const DATABASE = "care_fillylive";
 /** What is known about each recording. */
 const RECORDINGS = "recordings";
-/** Its sound, in the pieces it came in, so a crash loses only the last one. */
+/** Its sound: each piece of speech by itself, without the silence between. */
 const PARTS = "parts";
 
 // They hold what patients say, so little is kept and not for long.
@@ -15,17 +17,7 @@ export const KEPT_HOURS = 48;
 export const KEPT_COUNT = 20;
 const KEPT_BYTES = 400 * 1024 * 1024;
 
-/** What is known about a call. It changes while the call goes on. */
-export interface Facts {
-  /** CARE's id of it, which it is filed under there and in Medispeak. */
-  sessionId: string;
-  /** How many times somebody spoke. */
-  segments: number;
-  /** Whether Filly got to the end of it. */
-  isDone: boolean;
-}
-
-export interface Recording extends Facts {
+export interface Recording {
   id: string;
   /** The clinician who made it. On a shared computer others can't see it. */
   userId: string;
@@ -33,11 +25,21 @@ export interface Recording extends Facts {
   patientId: string | null;
   from: "call" | "file";
   startedAt: number;
+  /** Medispeak's number for the session it was last used in. */
+  sessionId: string;
+  /** How many pieces of speech there are, and how long and large together. */
+  segments: number;
   durationMs: number;
   bytes: number;
+  /** Whether a form was open while they spoke, which it could fill in again. */
+  isInForm: boolean;
+  /** Whether Filly got to the end of it. */
+  isDone: boolean;
 }
 
 export type Origin = Pick<Recording, "userId" | "patientId" | "from">;
+
+const NOTHING = { segments: 0, durationMs: 0, bytes: 0, isInForm: false };
 
 const resultOf = <T>(request: IDBRequest<T>) =>
   new Promise<T>((resolve, reject) => {
@@ -81,31 +83,45 @@ async function transact<T>(
 const partsOf = (id: string) => IDBKeyRange.bound([id], [id, []]);
 
 /** Notes something about a recording that is still there. */
-export const update = (id: string, facts: Facts) =>
+export const update = (id: string, facts: Partial<Recording>) =>
   transact("readwrite", async (recordings) => {
     const saved = await resultOf<Recording | undefined>(recordings.get(id));
     if (saved) recordings.put({ ...saved, ...facts });
   });
 
-/** Adds sound to a recording, which begins with its first part. */
-export const append = (recording: Recording, part: Blob) =>
+/** Adds speech to a recording, which begins with the first of it. */
+export const append = (
+  started: Origin &
+    Pick<Recording, "id" | "startedAt" | "sessionId" | "isInForm">,
+  pieces: Blob[],
+) =>
   transact("readwrite", async (recordings, parts) => {
-    const saved = await resultOf<Recording | undefined>(
-      recordings.get(recording.id),
-    );
-    recordings.put({ ...recording, bytes: (saved?.bytes ?? 0) + part.size });
-    parts.add(part, [
-      recording.id,
-      await resultOf(parts.count(partsOf(recording.id))),
-    ]);
+    const { id } = started;
+    const saved = await resultOf<Recording | undefined>(recordings.get(id));
+    const { segments, durationMs, bytes, isInForm } = saved ?? NOTHING;
+    pieces.forEach((piece, i) => parts.add(piece, [id, segments + i]));
+    recordings.put({
+      ...started,
+      segments: segments + pieces.length,
+      durationMs: durationMs + msOf(pieces),
+      bytes: pieces.reduce((sum, { size }) => sum + size, bytes),
+      isInForm: started.isInForm || isInForm,
+      isDone: false,
+    });
   });
 
 /** All of its sound, or null when it is gone. */
-export const load = (id: string) =>
-  transact("readonly", async (_, parts) => {
-    const blobs = await resultOf<Blob[]>(parts.getAll(partsOf(id)));
-    return blobs.length ? new Blob(blobs, { type: blobs[0].type }) : null;
-  });
+export async function load(id: string) {
+  const pieces = await transact("readonly", (_, parts) =>
+    resultOf<Blob[]>(parts.getAll(partsOf(id))),
+  );
+  if (!pieces.length) return null;
+  if (pieces.length === 1) return pieces[0];
+  const [{ type }] = pieces;
+  // Before 28 December 2026 the microphone was recorded whole, or a file kept.
+  if (type !== PIECE_TYPE) return new Blob(pieces, { type });
+  return joinPieces(pieces);
+}
 
 export const remove = (...ids: string[]) =>
   transact("readwrite", async (recordings, parts) => {

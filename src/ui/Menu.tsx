@@ -66,24 +66,28 @@ const Radio = ({
 
 function Microphones() {
   const { t } = useTranslation();
-  const { names, chosen, choose, allow, isBlocked } = useMicrophones();
+  const { names, chosen, choose, allow, isBlocked } = useMicrophones({
+    asks: true,
+  });
   if (!names.length)
-    return (
+    return isBlocked ? (
       <div className="p-2">
-        {isBlocked && (
-          <p role="alert" className="mb-2 text-pretty">
-            {t("fillylive__ended_microphone")}
-          </p>
-        )}
+        <p role="alert" className="mb-2 text-pretty">
+          {t("fillylive__ended_microphone")}
+        </p>
         <Button
           look="ink"
           size="small"
           className="w-full"
           onClick={() => void allow()}
         >
-          {t("fillylive__microphone_choose")}
+          {t("fillylive__try_again")}
         </Button>
       </div>
+    ) : (
+      <p role="status" className="px-2 py-1.5">
+        {t("fillylive__microphone_loading")}
+      </p>
     );
   return ["", ...names].map((name) => (
     <Radio

@@ -1,3 +1,4 @@
+import { wait } from "@/lib/abort";
 import {
   CallFailed,
   type Ending,
@@ -34,6 +35,10 @@ export interface Reply {
 export interface Options {
   medispeak: MedispeakSession;
   brief: Brief;
+  /** Resolves once Filly is done with what it is doing on the screen. */
+  whenDone(): Promise<void>;
+  /** Whether this may be done while they speak, like filling something in. */
+  goesOn(tool: string): boolean;
   /** What these words plainly ask for, so no model has to be asked. */
   foresee(words: string): FunctionCall | null;
   /**
@@ -42,6 +47,8 @@ export interface Options {
    */
   onSpeechStart(words: Promise<string | null>): void;
   onSpeechEnd(): void;
+  /** What sounded like speech had no words in it. */
+  onNoise(): void;
   /** The model is asked what is next. `onReply` always follows. */
   onAsk(): void;
   onReply(reply: Reply): void;
@@ -50,9 +57,29 @@ export interface Options {
   signal: AbortSignal;
 }
 
+/** A request for what is next. */
+interface Step {
+  stop: AbortController;
+  /** They have said more since. */
+  isOld: boolean;
+}
+
+/** How long new words wait for the step before them. Most take a second. */
+const PATIENCE_MS = 1_500;
+
 /** What was said until a pause, written out in case that was all. */
 interface Early {
   words: Promise<string>;
+  stop: AbortController;
+  /** What comes next, if it was. */
+  guess: Guess | null;
+}
+
+/** A step asked for before it was certain that they are done. */
+interface Guess {
+  /** The conversation it was asked with. */
+  items: Item[];
+  output: Promise<Item[]>;
   stop: AbortController;
 }
 
@@ -63,8 +90,10 @@ const endingOf = (error: unknown) =>
 export async function write(
   { medispeak, brief, signal }: Pick<Options, "medispeak" | "brief" | "signal">,
   piece: Blob,
+  turn: number,
 ) {
-  const attempt = () => medispeak.transcribe(piece, brief.languages, signal);
+  const attempt = () =>
+    medispeak.transcribe(piece, turn, brief.languages, signal);
   return attempt().catch((error) => {
     if (signal.aborted || endingOf(error) !== "failed") throw error;
     return attempt();
@@ -105,7 +134,9 @@ function shorten(items: Item[]) {
 export class Conversation {
   #items: Item[] = [];
   /** The step being waited for. */
-  #step: AbortController | null = null;
+  #step: Step | null = null;
+  /** Resolves when the last step was passed on or given up. */
+  #stepped = Promise.resolve();
   /** Something was said or done that no step has answered yet. */
   #isOwed = false;
   #isHearing = false;
@@ -116,6 +147,9 @@ export class Conversation {
   /** The last of them, so they go into the conversation in order. */
   #written = Promise.resolve();
   #early: Early | null = null;
+  #guess: Guess | null = null;
+  /** Counts the pieces of speech. What is sent early is part of the next one. */
+  #turn = 0;
   /** What was asked for so plainly that no step is needed to know it. */
   #foreseen: FunctionCall | null = null;
 
@@ -125,15 +159,26 @@ export class Conversation {
     this.#items.push(messageFrom(role, text));
   }
 
-  answer({ call_id }: FunctionCall, output: string) {
-    this.#items.push({ type: "function_call_output", call_id, output });
+  answer({ call_id }: FunctionCall, output: string, summary: string) {
+    this.#items.push({
+      type: "function_call_output",
+      call_id,
+      output,
+      summary,
+    });
+  }
+
+  /** The clinician did on the screen what this call would have done. */
+  note(call: FunctionCall, output: string, summary: string) {
+    this.#items.push(call);
+    this.answer(call, output, summary);
   }
 
   /** Asks what is next, now that something was added. */
   ask() {
     this.#isOwed = true;
     // What they just said belongs in it.
-    if (!this.#unwritten) void this.#ask();
+    if (!this.#unwritten) this.#ask();
   }
 
   /** Gives up on what was asked. */
@@ -143,24 +188,64 @@ export class Conversation {
     this.#stop();
   }
 
-  /** The clinician starts to say something. */
+  /**
+   * The clinician starts to say something. What they said before can still be
+   * filled in meanwhile, or long dictation would only go in at its end.
+   */
   hears() {
     this.#isHearing = true;
     this.options.onSpeechStart(
       new Promise((resolve) => (this.#settle = resolve)),
     );
-    this.#stop();
+    if (this.#step) this.#step.isOld = true;
   }
 
-  /** They paused. Written out now, it is there when that was all. */
+  /** They paused. Done now, all of this is ahead when that was all. */
   writeEarly(recording: Blob) {
     const { medispeak, brief, signal } = this.options;
     const stop = new AbortController();
     const until = AbortSignal.any([signal, stop.signal]);
-    const words = medispeak.transcribe(recording, brief.languages, until);
-    // Whoever wants the words finds out as well.
-    words.catch(() => {});
-    this.#early = { words, stop };
+    const words = medispeak.transcribe(
+      recording,
+      this.#turn,
+      brief.languages,
+      until,
+    );
+    const early: Early = { words, stop, guess: null };
+    this.#early = early;
+    words.then(
+      (said) => (early.guess = this.#askEarly(said.trim(), stop, until)),
+      // Whoever wants the words finds out as well.
+      () => {},
+    );
+  }
+
+  #askEarly(words: string, stop: AbortController, signal: AbortSignal) {
+    const { medispeak, brief, foresee } = this.options;
+    // What is still going on would have to be in it.
+    if (!words || signal.aborted || this.#step || this.#unwritten > 1)
+      return null;
+    if (foresee(words)) return null;
+    const items = [...this.#items, messageFrom("user", words)];
+    const output = medispeak.decide({ ...brief, items }, signal);
+    output.catch(() => {});
+    return { items, output, stop };
+  }
+
+  /** The guess, if nothing else was said or done since it was made. */
+  #rightGuess() {
+    const guess = this.#guess;
+    this.#guess = null;
+    if (!guess) return null;
+    const isRight =
+      guess.items.length === this.#items.length &&
+      guess.items.every(
+        (item, i) =>
+          item === this.#items[i] ||
+          JSON.stringify(item) === JSON.stringify(this.#items[i]),
+      );
+    if (!isRight) guess.stop.abort();
+    return isRight ? guess : null;
   }
 
   /** It was not all. */
@@ -175,25 +260,34 @@ export class Conversation {
     this.#isHearing = false;
     this.#unwritten++;
     this.options.onSpeechEnd();
-    const words = this.#write(recordings, this.#early);
+    const early = this.#early;
+    const words = this.#write(recordings, this.#turn, early);
+    this.#turn += recordings.length;
     this.#early = null;
     this.#written = this.#written.then(async () => {
       const said = await words;
       if (this.options.signal.aborted) return settle(null);
       settle(said);
+      // What came of the words before has to be in the conversation first.
+      await Promise.race([this.#stepped, wait(PATIENCE_MS)]);
+      this.#stop();
+      await this.options.whenDone();
+      if (this.options.signal.aborted) return;
+      this.#guess?.stop.abort();
+      this.#guess = early?.guess ?? null;
       this.#take(said);
       this.#unwritten--;
-      if (!this.#isHearing && !this.#unwritten) void this.#ask();
+      if (!this.#isHearing && !this.#unwritten) this.#ask();
     });
   }
 
   /** Resolves to null when it could not be written out. */
-  async #write(recordings: Blob[], early: Early | null) {
+  async #write(recordings: Blob[], turn: number, early: Early | null) {
     const known = await early?.words.catch(() => null);
     if (typeof known === "string") return known.trim();
     try {
       const texts = await Promise.all(
-        recordings.map((piece) => write(this.options, piece)),
+        recordings.map((piece, i) => write(this.options, piece, turn + i)),
       );
       return texts.join(" ").trim();
     } catch (error) {
@@ -203,7 +297,7 @@ export class Conversation {
   }
 
   #take(words: string | null) {
-    if (words === "") return;
+    if (words === "") return this.options.onNoise();
     // Together with something said before, it may mean something else.
     this.#foreseen =
       words === null || this.#isOwed ? null : this.options.foresee(words);
@@ -212,8 +306,12 @@ export class Conversation {
     this.#isOwed = true;
   }
 
-  async #ask() {
-    const { medispeak, brief, onAsk, signal } = this.options;
+  #ask() {
+    this.#stepped = this.#next();
+  }
+
+  async #next() {
+    const { medispeak, brief, onAsk, goesOn, signal } = this.options;
     if (signal.aborted) return;
     // It was only noise. Whoever listens may still want what it interrupted.
     if (!this.#isOwed) return this.#reply("completed");
@@ -224,19 +322,29 @@ export class Conversation {
     this.#foreseen = null;
     if (foreseen) return this.#follow([foreseen]);
 
-    const step = new AbortController();
-    this.#step = step;
     this.#items = shorten(this.#items);
+    const guess = this.#rightGuess();
+    const stop = guess?.stop ?? new AbortController();
+    const { signal: stopped } = stop;
+    const step: Step = { stop, isOld: false };
+    this.#step = step;
     try {
-      const output = await medispeak.decide(
-        { ...brief, items: this.#items },
-        AbortSignal.any([signal, step.signal]),
-      );
-      if (step.signal.aborted) return;
+      const output = await (guess?.output ??
+        medispeak.decide(
+          { ...brief, items: this.#items },
+          AbortSignal.any([signal, stopped]),
+        ));
+      if (stopped.aborted) return;
       this.#step = null;
-      this.#follow(output);
+      const calls = output.filter(isCall);
+      // Anything else waits for what they are saying now.
+      const isStillRight =
+        !step.isOld ||
+        (calls.length > 0 && calls.every(({ name }) => goesOn(name)));
+      if (isStillRight) this.#follow(output);
+      else this.#reply("cancelled");
     } catch (error) {
-      if (step.signal.aborted || signal.aborted) return;
+      if (stopped.aborted || signal.aborted) return;
       this.#step = null;
       if (!this.#isOver(error)) this.#reply("failed");
     }
@@ -255,7 +363,7 @@ export class Conversation {
 
   #stop() {
     if (!this.#step) return;
-    this.#step.abort();
+    this.#step.stop.abort();
     this.#step = null;
     this.#reply("cancelled");
   }

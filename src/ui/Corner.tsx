@@ -207,7 +207,7 @@ export function Corner({
           type="button"
           aria-label={label}
           aria-keyshortcuts={hasShortcut ? "Control+Alt" : undefined}
-          title={hasShortcut ? `${label} (${TWO_KEYS})` : label}
+          title={hasShortcut ? `${label}  ${TWO_KEYS}` : label}
           aria-description={t("fillylive__move_about")}
           className={clsx(
             "focus-visible:outline-ink pointer-events-auto relative touch-none rounded-full transition-transform focus-visible:outline-2",
@@ -242,7 +242,7 @@ export function Corner({
             icon={Settings2}
             label={t("fillylive__menu")}
             popoverTarget={MENU_ID}
-            className="bg-paper text-ink hover:bg-rule absolute! -bottom-1 -left-1 shadow"
+            className="fillylive-no-mouse bg-paper text-ink hover:bg-rule absolute! -bottom-1 -left-1 shadow"
           />
         )}
       </div>

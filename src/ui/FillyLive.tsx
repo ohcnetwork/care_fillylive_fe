@@ -7,7 +7,7 @@ import { useTranslation } from "react-i18next";
 
 import { Session, type Source } from "@/agent/session";
 import { view } from "@/agent/view";
-import { follow, keep, record } from "@/history/record";
+import { follow, keep } from "@/history/record";
 import { type Origin, tidy } from "@/history/recordings";
 import { type PluginMeta, readConfig } from "@/lib/config";
 import { whenIdle } from "@/lib/idle";
@@ -139,27 +139,11 @@ export function FillyLive({ __meta }: { __meta?: PluginMeta }) {
     );
     void session.current.start(facilityId);
   };
-  const originOf = (from: Origin["from"]) => ({
-    userId: user!.id,
-    patientId,
-    from,
-  });
-  const start = () =>
-    begin({
-      onListening: (...listening) => {
-        if (settings?.history) record(originOf("call"), ...listening);
-      },
-    });
+  const history = (from: Origin["from"]) =>
+    settings?.history && user && keep({ userId: user.id, patientId, from });
+  const start = () => begin({ ...history("call") });
   const use = (recording: Blob, id?: string) =>
-    begin({
-      recording,
-      onReadable: (...readable) => {
-        const [, facts, signal] = readable;
-        if (id) follow(id, facts, signal);
-        else if (settings?.history)
-          void keep(recording, originOf("file"), ...readable);
-      },
-    });
+    begin({ recording, ...(id ? follow(id) : history("file")) });
   const stop = () => session.current?.end();
   const startOrStop = phase === "idle" ? start : stop;
   useTwoKeys(settings?.shortcut ? startOrStop : null);

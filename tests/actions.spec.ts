@@ -16,6 +16,24 @@ test("opens pages and says what changed", async ({ page, model }) => {
   await expect(page).toHaveURL(/settings\/devices/);
 });
 
+test("shows what there is instead, when a control is gone", async ({
+  model,
+}) => {
+  const add = await model.control(/button "Add Location"/);
+  await model.calls("press", await model.control(/link "Devices"/));
+  const gone = await model.calls("press", add);
+  expect(gone).toMatch(/^Nothing was done with e\d+: it is not on the screen/);
+  expect(gone).toMatch(/The screen now:\nscreen: "Devices"[^]*"Add Device"/);
+  expect(await model.summary()).toMatch(
+    /^Nothing was done with e\d+: Add Location\.$/,
+  );
+
+  const { ref } = await model.control(/link "Locations"/);
+  const wrong = await model.calls("press", { ref, name: "Add Device" });
+  expect(wrong).toMatch(/is "Locations.*, not "Add Device"/);
+  expect(wrong).toMatch(/\ne\d+ \S+ "Add Device"/);
+});
+
 test("fills text and dropdowns and reads them back", async ({
   page,
   model,
@@ -46,6 +64,9 @@ test("offers the list instead of taking a similar option", async ({
     const result = await model.calls("fill", { fields: [{ ref, value }] });
     expect(result).toContain(`No single option is called "${value}"`);
     expect(result).toMatch(/The list has: .*Ward/);
+    expect(await model.summary()).toBe(
+      `Not all of it was filled in: Location Form: ${value} (not filled in).`,
+    );
   }
   const form = page.getByRole("dialog").getByRole("combobox").first();
   await expect(form).not.toHaveText("Ward");
@@ -72,6 +93,9 @@ test("undoes its last change, but not what someone typed since", async ({
   await model.calls("fill", { fields: [{ ref, value: "Ward" }] });
   await search.fill("Pharmacy");
   expect(await model.calls("undo")).toContain("has changed since");
+  expect(await model.summary()).toBe("Not all of it was undone.");
+  await model.calls("undo");
+  expect(await model.summary()).toBe("There is nothing left to undo.");
   await expect(search).toHaveValue("Pharmacy");
 });
 

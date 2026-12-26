@@ -1,8 +1,14 @@
 /** Thrown between two steps of an action when the clinician takes over. */
 export class Interrupted extends Error {}
 
-export function throwIfInterrupted(signal: AbortSignal) {
-  if (signal.aborted) throw new Interrupted();
+/** Why an action was aborted: the clinician clicked or typed on the page. */
+export const TAKEN_OVER = new Interrupted("taken over");
+
+/** Why an action was aborted: the clinician said something like "stop". */
+export const TOLD_TO_STOP = new Interrupted("told to stop");
+
+export function throwIfInterrupted({ aborted, reason }: AbortSignal) {
+  if (aborted) throw reason instanceof Interrupted ? reason : new Interrupted();
 }
 
 /** Resolves early when `signal` aborts. Callers decide what that means. */

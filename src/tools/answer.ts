@@ -56,3 +56,15 @@ export function answerOf({ title, lines }: Writing): Answer | null {
   };
   return answer.title || answer.lines.length ? answer : null;
 }
+
+/** All that it says, on one line. */
+export function wordsOf(writing: Writing) {
+  const { title = "", lines = [] } = answerOf(writing) ?? {};
+  return [
+    title,
+    ...lines.map(({ text, details }) => [text, ...details].join(", ")),
+  ]
+    .filter(Boolean)
+    .join("; ")
+    .replaceAll("**", "");
+}

@@ -1,5 +1,6 @@
 import { CallFailed } from "@/voice/medispeak";
-import { SAMPLE_RATE, findSpeech } from "@/voice/speech";
+import { findSpeech } from "@/voice/speech";
+import { SAMPLE_RATE } from "@/voice/wav";
 
 /** Larger ones are longer than what Filly takes, or not speech. */
 const MAX_BYTES = 100 * 1024 * 1024;
@@ -33,5 +34,5 @@ export async function readRecording(file: Blob, signal: AbortSignal) {
   if (seconds > MAX_MINUTES * 60) throw new CallFailed("file_too_long");
   const pieces = await findSpeech(samples, signal);
   if (!pieces.length) throw new CallFailed("file_silent");
-  return { pieces, durationMs: seconds * 1_000 };
+  return pieces;
 }

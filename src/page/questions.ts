@@ -39,6 +39,22 @@ export function adderIn(block: HTMLElement) {
   return last && valueOf(last) === "" ? last : null;
 }
 
+/** The box that is adding an entry to a list right now. */
+export const openAdder = () =>
+  [
+    ...document.querySelectorAll(
+      "[data-question-id] [role=combobox][aria-expanded=true]",
+    ),
+  ].find(
+    (box) => adderIn(box.closest<HTMLElement>("[data-question-id]")!) === box,
+  );
+
+/** The button in it that says this. */
+export const buttonIn = (block: HTMLElement, label: string) =>
+  [...block.querySelectorAll("button")].find(
+    ({ textContent }) => simplify(textContent ?? "") === simplify(label),
+  );
+
 /** The rows a block is in, one for each repeating group around it. */
 function rowsOf({ dataset: { responsePath } }: HTMLElement) {
   const path = JSON.parse(responsePath ?? "[]") as { rowIndex: number }[];

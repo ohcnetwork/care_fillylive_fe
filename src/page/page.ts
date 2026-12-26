@@ -28,6 +28,10 @@ export interface Control {
   row: string;
 }
 
+/** With what it belongs to, which may be all that tells it from another. */
+export const nameInFull = ({ name, row }: Control) =>
+  [name, row].filter(Boolean).join(" in ");
+
 /** Enough for CARE's densest screens without drowning the model. */
 const MAX_CONTROLS = 120;
 const MAX_TEXT = 4_000;

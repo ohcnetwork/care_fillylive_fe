@@ -43,7 +43,7 @@ const HOLDS_A_VALUE =
 /** The label of the form row an element sits in, for fields nobody labelled. */
 function rowLabel(element: Element) {
   let parent = element.parentElement;
-  for (let depth = 0; parent && depth < 4; depth++) {
+  for (let depth = 0; parent && depth < 7; depth++) {
     const fields = [...parent.querySelectorAll(HOLDS_A_VALUE)];
     if (fields.filter(isVisible).length > 1) return "";
     const label = parent.querySelector("label, legend, [data-slot$=label]");

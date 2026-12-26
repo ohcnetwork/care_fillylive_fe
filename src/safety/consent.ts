@@ -45,6 +45,8 @@ const wordsOf = (said: string) =>
   said
     .toLowerCase()
     .replaceAll("’", "'")
+    // Invisible, and only sometimes there between the same letters.
+    .replace(/[\u200c\u200d]/g, "")
     .split(/[^\p{L}\p{M}\p{N}']+/u)
     .filter(Boolean);
 
@@ -68,6 +70,18 @@ const SAVE_STEMS =
 /** Anything that could turn the request around. */
 const NOT =
   /^(?:no|not|don't|dont|never|wait|stop|later|cancel|before|without|unless|मत|नहीं|ना|नको|नका|വേണ്ട|.*രുത്|வேண்டாம்|.*ாதே|.*ாதீர்கள்|ಬೇಡ|.*ಬೇಡಿ)$/u;
+
+/** Said while Filly works, these mean that it has to stop right there. */
+const STOP =
+  /(?:^| )(?:wait|stop|cancel|don't|dont|hold on|no no|leave (?:it|that)|रुक|रुको|रुकिए|मत|थांब|थांबा|नको|(?:നിർ|നിര്)ത്ത(?:്|ൂ)|വേണ്ട|മതി|நிறுத்து|நிறுத்துங்க|நிறுத்துங்கள்|வேண்டாம்|போதும்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲಿಸಿ|ಬೇಡ|ಸಾಕು)(?: |$)/u;
+/** Further on in more words than this it is mostly about the patient. */
+const SHORT = 5;
+
+export function isStop(said: string) {
+  const words = wordsOf(said);
+  const start = words.length > SHORT ? words.slice(0, 2) : words;
+  return STOP.test(start.join(" "));
+}
 
 /** What happens to a draft. "Save it" never means one of these. */
 const DRAFTS = new Set(["discard", "resume"]);

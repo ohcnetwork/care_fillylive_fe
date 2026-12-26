@@ -1,78 +1,43 @@
-import {
-  type Facts,
-  type Origin,
-  type Recording,
-  append,
-  tidy,
-  update,
-} from "@/history/recordings";
+import type { Source } from "@/agent/session";
+import { type Origin, append, tidy, update } from "@/history/recordings";
+import { openForm } from "@/tools/forms";
 
-/** How often a part is written, which is what a crash can lose. */
-const PART_MS = 5_000;
-/** Plenty for speech: ten minutes take about 2 MB. */
-const BITS_PER_SECOND = 32_000;
+type Listener = Pick<Source, "onSpoken" | "onEnd">;
 
-const begin = (origin: Origin) => ({
-  ...origin,
-  id: crypto.randomUUID(),
-  startedAt: Date.now(),
-  bytes: 0,
-});
-
-/** Records until `signal`. A call in which nobody spoke leaves nothing behind. */
-export function record(
-  origin: Origin,
-  microphone: MediaStream,
-  facts: Facts,
-  signal: AbortSignal,
-) {
-  const started = begin(origin);
-  const recorder = new MediaRecorder(microphone, {
-    audioBitsPerSecond: BITS_PER_SECOND,
-  });
-  const waiting: Blob[] = [];
-  let written = Promise.resolve();
-  recorder.ondataavailable = ({ data }) => {
-    waiting.push(data);
-    if (!facts.segments) return;
-    const durationMs = Date.now() - started.startedAt;
-    const recording: Recording = { ...started, ...facts, durationMs };
-    const parts = waiting.splice(0);
-    written = written
-      .then(async () => {
-        for (const part of parts) if (part.size) await append(recording, part);
-      })
-      .catch(() => {});
+/** Keeps what is said in a call or an uploaded file, from the first of it. */
+export function keep(origin: Origin): Listener {
+  const started = {
+    ...origin,
+    id: crypto.randomUUID(),
+    startedAt: Date.now(),
   };
-  recorder.onstop = () =>
-    void written.then(() => tidy(origin.userId)).catch(() => {});
-  recorder.start(PART_MS);
-  const stop = () => recorder.state !== "inactive" && recorder.stop();
-  signal.addEventListener("abort", stop);
+  let written = Promise.resolve();
+  const next = (write: () => Promise<void>) => {
+    written = written.then(write).catch(() => {});
+  };
+  return {
+    onSpoken: (pieces, sessionId) => {
+      const isInForm = !!openForm.get().invoke;
+      next(() => append({ ...started, sessionId, isInForm }, pieces));
+    },
+    onEnd: (isDone) =>
+      next(async () => {
+        if (isDone) await update(started.id, { isDone });
+        await tidy(origin.userId);
+      }),
+  };
 }
 
-/** Keeps a file that Filly could use, and how that went. */
-export async function keep(
-  file: Blob,
-  origin: Origin,
-  durationMs: number,
-  facts: Facts,
-  signal: AbortSignal,
-) {
-  const recording = { ...begin(origin), ...facts, durationMs };
-  const kept = append(recording, file).then(() => tidy(origin.userId));
-  follow(recording.id, facts, signal, kept);
-  await kept.catch(() => {});
-}
-
-/** Notes how it went with a recording, once Filly is through with it. */
-export function follow(
-  id: string,
-  facts: Facts,
-  signal: AbortSignal,
-  kept = Promise.resolve(),
-) {
-  signal.addEventListener("abort", () => {
-    void kept.then(() => update(id, facts)).catch(() => {});
-  });
+/** Notes how it goes with a recording that is used again. */
+export function follow(id: string): Listener {
+  let latest: string;
+  return {
+    onSpoken: (_, sessionId) => {
+      latest = sessionId;
+    },
+    onEnd: (isDone) => {
+      if (latest)
+        void update(id, { sessionId: latest, isDone }).catch(() => {});
+    },
+  };
 }

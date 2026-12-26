@@ -1,11 +1,11 @@
-import { Interrupted } from "@/lib/abort";
+import { Interrupted, TOLD_TO_STOP } from "@/lib/abort";
 import type { Host } from "@/lib/host";
 import { Problem } from "@/lib/problem";
-import type { Page } from "@/page/page";
+import { type Page, nameInFull } from "@/page/page";
 import { scrollerAt } from "@/page/places";
 import { settle } from "@/page/settle";
-import type { Gate, Turn } from "@/safety/gate";
-import { LOOKS, WRITTEN, type Writing } from "@/tools/answer";
+import { type Gate, SAVES, type Turn } from "@/safety/gate";
+import { LOOKS, WRITTEN, type Writing, wordsOf } from "@/tools/answer";
 import { type Board, Drawer, type Mark, SHAPES } from "@/tools/draw";
 import { type Answer, Forms } from "@/tools/forms";
 import { readTabs } from "@/tools/tabs";
@@ -22,6 +22,22 @@ interface Tool {
   description: string;
   parameters: ReturnType<typeof input>;
   run(input: never, context: Context): string | Promise<string>;
+  /**
+   * Goes on while the clinician speaks, unless they say stop. What it fills in
+   * is not saved, and finding out how far it got takes longer than the rest.
+   */
+  goesOn?: boolean;
+  /**
+   * What it is about, for the hospital's records. See `summarise`. As a
+   * function it is asked for once the tool has run.
+   */
+  summary?(input: never): string | (() => string);
+}
+
+/** What the model is told of a call, and whether the tool got to run. */
+export interface Outcome {
+  output: string;
+  isDone: boolean;
 }
 
 const text = (description: string) => ({ type: "string", description });
@@ -67,15 +83,25 @@ const ANSWER = "answer";
 export const isLast = (tool: string, result: string) =>
   tool === STAY_SILENT || (tool === ANSWER && result.startsWith(WRITTEN));
 
+export const notDone = (output: string): Outcome => ({ output, isDone: false });
+
 /** Always answers with text the model can act on, whatever goes wrong. */
-export async function attempt(step: () => string | Promise<string>) {
+export async function attempt(
+  step: () => string | Promise<string>,
+): Promise<Outcome> {
   try {
-    return await step();
+    return { output: await step(), isDone: true };
   } catch (error) {
     if (error instanceof Interrupted)
-      return "Stopped part-way: the clinician took over. Listen to them, and look before you go on.";
-    if (error instanceof Problem) return error.message;
-    return "That failed because of a fault in Filly. Tell the clinician, and don't repeat it.";
+      return notDone(
+        error === TOLD_TO_STOP
+          ? "Stopped part-way, because of what they say next. If they did not mean you, look and do the rest."
+          : "Stopped part-way: the clinician took over. Listen to them, and look before you go on.",
+      );
+    if (error instanceof Problem) return notDone(error.message);
+    return notDone(
+      "That failed because of a fault in Filly. Tell the clinician, and don't repeat it.",
+    );
   }
 }
 
@@ -92,8 +118,12 @@ export class Tools {
     endCall: () => void,
     isRecorded: boolean,
   ) {
-    const forms = new Forms(page, gate);
+    const forms = new Forms(page, gate, host);
     this.#forms = forms;
+    const named = (ref: string, otherwise = ref) => {
+      const control = page.resolve(ref);
+      return (control && nameInFull(control)) || otherwise;
+    };
     const drawer = new Drawer(page, board);
     this.#tools = {
       look: {
@@ -126,6 +156,8 @@ export class Tools {
         }),
         run: ({ ref, name }: { ref: string; name: string }, { signal, turn }) =>
           gate.press(ref, name, turn, signal),
+        summary: ({ ref, name }: { ref: string; name: string }) =>
+          named(ref, name),
       },
       fill: {
         description:
@@ -139,7 +171,19 @@ export class Tools {
         run: (
           { fields }: { fields: { ref: string; value: string }[] },
           { signal },
-        ) => gate.fill(fields, signal),
+        ) => forms.fillOnScreen(fields, signal),
+        goesOn: true,
+        summary: ({ fields }: { fields: { ref: string; value: string }[] }) => {
+          const lines = fields.map(
+            ({ ref, value }) => `${named(ref)}: ${value}`,
+          );
+          return () =>
+            lines
+              .map((line, i) =>
+                gate.unfilled.has(i) ? `${line} (not filled in)` : line,
+              )
+              .join("; ");
+        },
       },
       read_form: {
         description:
@@ -149,8 +193,14 @@ export class Tools {
       },
       fill_form: {
         description:
-          "Fill questions of the open clinical form, and add entries to its lists. Put everything the clinician just said in one call. An empty values list clears an answer, unless there is a note: then the answer stays and gets the note.",
+          "Fill questions of the open clinical form, add entries to its lists, and fill in more of the ones that are there. Put everything the clinician just said in one call. An empty values list clears an answer, unless there is a note: then the answer stays and gets the note.",
         parameters: input({
+          no_place: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Every value they just dictated that no question of this form asks for, like temperature 99. Empty when all of it has a place",
+          },
           answers: {
             type: "array",
             items: input(
@@ -164,7 +214,19 @@ export class Tools {
                 },
                 note: text("A note for this answer, if the clinician gave one"),
                 since: text(
-                  "Only for a new symptom or diagnosis: the day it began as YYYY-MM-DD, if they said since when. Then give each entry an answer of its own",
+                  "Only for a symptom or diagnosis: the day it began as YYYY-MM-DD, if they said since when. Then give each entry an answer of its own",
+                ),
+                rest: {
+                  type: "array",
+                  description:
+                    'Only for an entry in a list, new or there already: what else they said about it, for the fields its kind has after "As rest". Then give each entry an answer of its own',
+                  items: input({
+                    field: text("What the field is called, like Frequency"),
+                    value: text("Its value. For a dropdown the exact option"),
+                  }),
+                },
+                with: text(
+                  "Only for an appointment: the person, place or service it is with, if they named one",
                 ),
                 ...(isRecorded && { said: SAID }),
               },
@@ -173,15 +235,19 @@ export class Tools {
           },
         }),
         run: (
-          { answers }: { answers: Answer[] },
+          { answers, no_place }: { answers: Answer[]; no_place?: string[] },
           { signal, recorded }: Context,
-        ) => forms.fill(answers, signal, recorded),
+        ) => forms.fill(answers, signal, { recorded, noPlace: no_place }),
+        goesOn: true,
+        summary: ({ answers }: { answers: Answer[] }) =>
+          forms.summarise(answers),
       },
       show: {
         description:
           "Scroll to a control and point at it, when the clinician asks where something is.",
         parameters: input({ ref: REF }),
         run: ({ ref }: { ref: string }) => gate.scrollTo(ref),
+        summary: ({ ref }: { ref: string }) => named(ref),
       },
       [ANSWER]: {
         description:
@@ -223,6 +289,7 @@ export class Tools {
           [],
         ),
         run: (writing: Writing) => drawer.answer(writing),
+        summary: wordsOf,
       },
       draw: {
         description:
@@ -273,6 +340,12 @@ export class Tools {
         }),
         run: ({ marks }: { marks: Mark[] }, { signal }) =>
           drawer.draw(marks.slice(0, MAX_MARKS), signal),
+        summary: ({ marks }: { marks: Mark[] }) =>
+          marks
+            .map(({ shape, on = "", text = "" }) =>
+              [shape, named(on), text].filter(Boolean).join(" "),
+            )
+            .join("; "),
       },
       clear_drawings: {
         description:
@@ -301,7 +374,9 @@ export class Tools {
           gate.dismiss();
           host.router.history.back();
           await settle(host, signal);
-          return page.changes() || "The page did not change.";
+          const changes = page.changes();
+          if (!changes) throw new Problem("The page did not change.");
+          return changes;
         },
       },
       confirm: {
@@ -309,6 +384,7 @@ export class Tools {
           "Carry out the press that is waiting, right after the clinician clearly said yes to it. Never call it on your own judgement.",
         parameters: input(),
         run: (_: object, { signal, turn }) => gate.confirm(turn, signal),
+        summary: () => (gate.approval ? nameInFull(gate.approval.control) : ""),
       },
       decline: {
         description:
@@ -324,6 +400,7 @@ export class Tools {
           "Put back what the fields showed before your last change. It cannot undo something CARE has saved.",
         parameters: input(),
         run: (_: object, { signal }) => gate.undo(signal),
+        summary: () => "",
       },
       [STAY_SILENT]: {
         description:
@@ -333,7 +410,7 @@ export class Tools {
       },
       end_call: {
         description:
-          "End this call when the clinician says they are done. Do not say goodbye.",
+          "End this call, only when the clinician says they are done with you. Never because you could not do something. Do not say goodbye.",
         parameters: input(),
         run: () => {
           endCall();
@@ -353,10 +430,14 @@ export class Tools {
     );
   }
 
-  async run(name: string, args: string, context: Context) {
+  goesOn(name: string) {
+    return !!this.#tools[name]?.goesOn;
+  }
+
+  async run(name: string, args: string, context: Context): Promise<Outcome> {
     const tool = this.#tools[name];
-    if (!tool) return `There is no tool called ${name}.`;
-    const result = await attempt(() => {
+    if (!tool) return notDone(`There is no tool called ${name}.`);
+    const { output, isDone } = await attempt(() => {
       const given = JSON.parse(args || "{}") as object;
       const missing = tool.parameters.required.filter((key) => !(key in given));
       if (missing.length)
@@ -366,7 +447,30 @@ export class Tools {
       return tool.run(given as never, context);
     });
     const guide = await this.introduceForm();
-    return guide ? `${result}\n\n${guide}` : result;
+    return { output: guide ? `${output}\n\n${guide}` : output, isDone };
+  }
+
+  /**
+   * Puts a call into words for the hospital's records, once its result is known.
+   * Call it before the action, while what it refers to is still there. A result
+   * can show what else is on the screen, so only how it went is taken from it,
+   * and nothing from tools that only show.
+   */
+  summarise(name: string, args: string) {
+    let about: string | (() => string) | undefined;
+    try {
+      about = this.#tools[name]?.summary?.(JSON.parse(args || "{}") as never);
+    } catch {
+      // The model got the input wrong, which the result says.
+    }
+    return ({ output, isDone }: Outcome) => {
+      if (isDone && about === undefined) return "Done.";
+      const [outcome] = /^[^".,:\n]+/.exec(output) ?? [""];
+      const told = typeof about === "function" ? about() : about;
+      const went = told ? `${outcome.trim()}: ${told}` : outcome.trim();
+      const saved = SAVES.find((text) => output.includes(text)) ?? "";
+      return `${went}. ${saved}`.trim();
+    };
   }
 
   /** How to fill the form that is open, if the model does not know it yet. */

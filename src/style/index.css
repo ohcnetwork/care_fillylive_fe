@@ -155,6 +155,16 @@
   }
 }
 
+/* A mouse has the right click for this, so there only the keyboard shows it. */
+@utility fillylive-no-mouse {
+  @media (hover: hover) {
+    &:not(:focus-visible) {
+      opacity: 0;
+      pointer-events: none;
+    }
+  }
+}
+
 /*
  * Filly itself and its menu are part of CARE to look at, so they have its
  * colours. Only what Filly writes on the page is in the pen's.

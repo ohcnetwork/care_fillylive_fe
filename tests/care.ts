@@ -102,6 +102,10 @@ export const test = base.extend<Fixtures>({
           },
         }),
       );
+      // CARE remembers what was picked from its lists, which nothing here needs.
+      await page.route("**/valueset/*/add_recent_view/", (route) =>
+        route.fulfill({ json: {} }),
+      );
       await use();
     },
     { auto: true },
@@ -189,3 +193,38 @@ export async function startCall(page: Page, model?: Model) {
 }
 
 export { expect };
+
+/** Catches what CARE would save, so these tests write to no database. */
+export async function catchSaves(page: Page, status = 200) {
+  const saves: unknown[] = [];
+  await page.route("**/api/v1/facility/*/location/**", (route) => {
+    if (route.request().method() === "GET") return route.fallback();
+    saves.push(route.request().postDataJSON());
+    return route.fulfill({
+      status,
+      json:
+        status === 200
+          ? { id: "new", name: "Ward Seven" }
+          : { errors: [{ msg: "Name is taken" }] },
+    });
+  });
+  return saves;
+}
+
+/** What Filly is doing in a call. */
+export const status = (page: Page) =>
+  filly(page)
+    .getByRole("region", { name: "Call with Filly" })
+    .getByRole("status");
+
+/** Opens the form, fills it, and presses Create, which has to wait. */
+export async function reachSave(model: Model) {
+  await model.calls("press", await model.control(/button "Add Location"/));
+  await model.calls("fill", {
+    fields: [
+      { ref: await model.ref(/textbox "Name"/), value: "Ward Seven" },
+      { ref: await model.ref(/combobox "Location Form"/), value: "Ward" },
+    ],
+  });
+  return model.calls("press", await model.control(/button "Create"/));
+}

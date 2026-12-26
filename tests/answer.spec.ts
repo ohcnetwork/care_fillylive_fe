@@ -40,6 +40,7 @@ test("writes a value large, beside what it is about", async ({
   // The next question gets its own answer.
   await model.hears("how many are there");
   expect(await model.answerTo(answer)).toBe("Written, and they can see it.");
+  expect(await model.summary()).toBe("Written: Room on this page.");
   await model.decides(["answer", { title: "**4** locations" }]);
   await expect(filly(page).getByText("locations")).toBeVisible();
   await expect(value).toHaveCount(0);

@@ -1,11 +1,14 @@
 import type { Page } from "@playwright/test";
 
 import {
+  catchSaves,
   expect,
   filly,
   openForm,
   openLocations,
+  reachSave,
   startCall,
+  status,
   test,
 } from "./care";
 import { audioFile } from "./voice";
@@ -14,7 +17,9 @@ const menu = (page: Page) =>
   filly(page).getByRole("dialog", { name: "Filly's menu" });
 
 async function openMenu(page: Page) {
-  await filly(page).getByRole("button", { name: "Filly's menu" }).click();
+  await filly(page)
+    .getByRole("button", { name: "Talk to Filly" })
+    .click({ button: "right" });
   await expect(menu(page)).toBeVisible();
 }
 
@@ -47,7 +52,7 @@ test.describe("the menu", () => {
   // The languages that are there when a site sets up none.
   test.use({ settings: { FILLY_LANGUAGES: undefined } });
 
-  test("opens with the button or a right click, and closes again", async ({
+  test("opens with a right click or the keyboard, and closes again", async ({
     page,
     facilityId,
   }) => {
@@ -56,8 +61,8 @@ test.describe("the menu", () => {
     await page.keyboard.press("Escape");
     await expect(menu(page)).toBeHidden();
 
-    const start = filly(page).getByRole("button", { name: "Talk to Filly" });
-    await start.click({ button: "right" });
+    await filly(page).getByRole("button", { name: "Filly's menu" }).focus();
+    await page.keyboard.press("Enter");
     await expect(menu(page)).toBeVisible();
     await page.getByRole("heading", { name: "Locations", level: 1 }).click();
     await expect(menu(page)).toBeHidden();
@@ -68,6 +73,76 @@ test.describe("the menu", () => {
       page.getByRole("heading", { name: "Filly Live settings" }),
     ).toBeVisible();
     await expect(menu(page)).toBeHidden();
+  });
+
+  test("has a button for the keyboard, not for the mouse", async ({
+    page,
+    facilityId,
+  }) => {
+    await openLocations(page, facilityId);
+    const button = filly(page).getByRole("button", { name: "Filly's menu" });
+    const start = filly(page).getByRole("button", { name: "Talk to Filly" });
+    await start.hover();
+    await expect(button).toHaveCSS("opacity", "0");
+    await expect(button).toHaveCSS("pointer-events", "none");
+    await start.focus();
+    await page.keyboard.press("Tab");
+    await expect(button).toBeFocused();
+    await expect(button).toHaveCSS("opacity", "1");
+  });
+
+  test.describe("on a phone", () => {
+    test.use({ hasTouch: true, isMobile: true });
+    test("always shows its button", async ({ page, facilityId }) => {
+      await openLocations(page, facilityId);
+      await expect(
+        filly(page).getByRole("button", { name: "Filly's menu" }),
+      ).toHaveCSS("opacity", "1");
+    });
+  });
+
+  test("lists the microphones right away, or says what is in the way", async ({
+    page,
+    facilityId,
+  }) => {
+    // The browser names none until one was allowed. Then it has two, and the
+    // default is offered as well.
+    await page.addInitScript(() => {
+      const { mediaDevices } = navigator;
+      const list = mediaDevices.enumerateDevices.bind(mediaDevices);
+      let isAllowed = false;
+      mediaDevices.enumerateDevices = async () =>
+        isAllowed ? list() : ([{ kind: "audioinput", deviceId: "" }] as never);
+      const open = mediaDevices.getUserMedia.bind(mediaDevices);
+      mediaDevices.getUserMedia = async (constraints) => {
+        if (document.body.dataset.blocked)
+          throw new DOMException("", "NotAllowedError");
+        const stream = await open(constraints);
+        isAllowed = true;
+        return stream;
+      };
+    });
+    await openLocations(page, facilityId);
+    const microphones = menu(page)
+      .getByRole("group", { name: "Microphone" })
+      .getByRole("radio");
+    const setBlocked = (blocked: string) =>
+      page.evaluate((is) => void (document.body.dataset.blocked = is), blocked);
+
+    await setBlocked("yes");
+    await openMenu(page);
+    await expect(menu(page).getByRole("alert")).toContainText(
+      "Filly needs your microphone",
+    );
+    await setBlocked("");
+    await menu(page).getByRole("button", { name: "Try again" }).click();
+    await expect(microphones).toHaveCount(3);
+    await expect(menu(page).getByRole("alert")).toHaveCount(0);
+
+    await page.reload();
+    await openMenu(page);
+    await expect(microphones.first()).toBeChecked();
+    await expect(microphones).toHaveCount(3);
   });
 
   test("sets the language that is expected", async ({
@@ -181,6 +256,28 @@ test.describe("an uploaded recording", () => {
     ).toBeVisible();
   });
 
+  test("goes on after Yes is pressed while Filly is still at it", async ({
+    page,
+    model,
+    facilityId,
+  }) => {
+    const saves = await catchSaves(page);
+    await openLocations(page, facilityId);
+    model.finds("Add a ward called Ward Seven.");
+    await upload(page, 2_000);
+    await reachSave(model);
+    await model.asked();
+    await filly(page).getByRole("button", { name: "Yes" }).click();
+    await expect.poll(() => saves.length).toBe(1);
+    await expect
+      .poll(() => model.last())
+      .toContain("The clinician pressed Yes on the screen.");
+    await model.decides(["stay_silent"]);
+    await expect(
+      filly(page).getByRole("button", { name: "Talk to Filly" }),
+    ).toBeVisible();
+  });
+
   test("is sent in few pieces, without its silence", async ({
     page,
     model,
@@ -228,19 +325,25 @@ test.describe("an uploaded recording", () => {
 });
 
 test.describe("the recording history", () => {
-  test("plays a call, uses it again and deletes it", async ({
+  test("keeps only the speech in a call, to play, use again or delete", async ({
     page,
     model,
+    read,
     facilityId,
   }) => {
-    await openLocations(page, facilityId);
+    await openForm(page, read, facilityId, "nurses-homecare-form");
     // Nobody speaks in this one.
     await startCall(page);
     await page.waitForTimeout(500);
     await stop(page);
     await startCall(page);
-    await model.hears("Pulse 84", 2_000);
+    await model.hears("Pulse 84", 1_000);
     await model.decides(["stay_silent"]);
+    await page.waitForTimeout(6_000);
+    await model.hears("SpO2 97", 1_000);
+    await expect(status(page)).toHaveText("Thinking…");
+    await model.decides(["stay_silent"]);
+    await expect(status(page)).toHaveText("Listening");
     await stop(page);
     // Long enough for the browser to write it down.
     await page.waitForTimeout(500);
@@ -248,20 +351,29 @@ test.describe("the recording history", () => {
     await page.reload();
     await openHistory(page);
     await expect(recordings(page)).toHaveCount(1);
-    await expect(recordings(page)).toContainText(/0:0[2-9] · Finished/);
+    // Twice a second, with a little around each. The call took over eight.
+    await expect(recordings(page)).toContainText(/0:0[3-5] · Finished/);
     await recordings(page).click();
     for (const [name, value] of [
-      ["Segments", "1"],
+      ["Segments", "2"],
       ["Source", "Call"],
-      ["Session ID", "care1"],
+      // Medispeak's own, not CARE's.
+      ["Session ID", "s1"],
     ])
       await expect(detail(page, name)).toHaveText(value);
+    // One sound, from the first thing said to the last.
+    const length = () =>
+      menu(page)
+        .locator("audio")
+        .evaluate((audio: HTMLAudioElement) => audio.duration);
+    await expect.poll(length).toBeGreaterThan(3);
+    expect(await length()).toBeLessThan(6);
     await menu(page).getByRole("button", { name: "Play" }).click();
     await expect
       .poll(async () =>
         Number(await menu(page).getByLabel("Position").inputValue()),
       )
-      .toBeGreaterThan(500);
+      .toBeGreaterThan(2_500);
     await menu(page).getByRole("button", { name: "Pause" }).click();
 
     model.finds("Pulse 84");
@@ -291,6 +403,65 @@ test.describe("the recording history", () => {
     await expect(recordings(page)).toHaveCount(0);
   });
 
+  test("offers to use again only what was said with a form open", async ({
+    page,
+    model,
+    facilityId,
+  }) => {
+    await openLocations(page, facilityId);
+    await startCall(page);
+    await model.hears("Open the overview tab");
+    await model.decides(["stay_silent"]);
+    await stop(page);
+    await openHistory(page);
+    await recordings(page).click();
+    await expect(
+      menu(page).getByRole("button", { name: "Delete" }),
+    ).toBeVisible();
+    await expect(
+      menu(page).getByRole("button", { name: "Process again" }),
+    ).toHaveCount(0);
+  });
+
+  test("keeps what was said just before the call was stopped", async ({
+    page,
+    model,
+    read,
+    facilityId,
+  }) => {
+    await openForm(page, read, facilityId, "nurses-homecare-form");
+    await startCall(page);
+    model.finds("Pulse 84");
+    await model.talk();
+    await stop(page);
+    await page.waitForTimeout(500);
+    await openHistory(page);
+    await expect(recordings(page)).toHaveCount(1);
+    // Filly did nothing with it, so there is reason to use it again.
+    await expect(recordings(page)).toContainText("Not finished");
+    model.finds("Pulse 84");
+    await recordings(page).click();
+    await menu(page).getByRole("button", { name: "Process again" }).click();
+    expect(await model.last()).toBe("Pulse 84");
+    await model.decides(["stay_silent"]);
+    await openHistory(page);
+    await expect(recordings(page)).toContainText("· Finished");
+  });
+
+  test("says when a call was stopped before Filly was done", async ({
+    page,
+    model,
+    facilityId,
+  }) => {
+    await openLocations(page, facilityId);
+    await startCall(page);
+    await model.hears("Open the overview tab");
+    await model.asked();
+    await stop(page);
+    await openHistory(page);
+    await expect(recordings(page)).toContainText("Not finished");
+  });
+
   test("says which call was cut off, and clears them all", async ({
     page,
     model,
@@ -302,10 +473,7 @@ test.describe("the recording history", () => {
     await model.decides(["stay_silent"]);
     await startCall(page);
     await model.hears("Pulse 84");
-    await model.asked();
-    // A part is written every five seconds.
-    await page.waitForTimeout(5_500);
-
+    await expect(status(page)).toHaveText("Thinking…");
     await page.reload();
     await openHistory(page);
     await expect(recordings(page)).toHaveCount(2);

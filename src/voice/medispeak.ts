@@ -38,6 +38,8 @@ interface FunctionCallOutput {
   type: "function_call_output";
   call_id: string;
   output: string;
+  /** For the hospital's records, if it keeps any. The model never sees it. */
+  summary?: string;
 }
 
 /** Part of a conversation, in the shape of OpenAI's Responses API. */
@@ -73,8 +75,9 @@ const SESSIONS = "/api/care_filly/v1/medispeak/sessions";
  */
 export class MedispeakSession {
   private constructor(
-    /** CARE's own id for it. */
+    /** Medispeak's number for it. */
     readonly id: string,
+    private readonly careId: string,
     private readonly url: string,
     private token: string,
   ) {}
@@ -100,16 +103,26 @@ export class MedispeakSession {
       }),
     );
     return new MedispeakSession(
+      session.medispeak_session_id,
       session.session_id,
       `${medispeakUrl}/scribe_sessions/${session.medispeak_session_id}/responses`,
       session.token,
     );
   }
 
-  /** What was said in a recording. Empty when that was nothing. */
-  async transcribe(recording: Blob, languages: string[], signal: AbortSignal) {
+  /**
+   * What was said in a recording. Empty when that was nothing. All that is sent
+   * for the same `turn` is the same speech, and the longest of it counts.
+   */
+  async transcribe(
+    recording: Blob,
+    turn: number,
+    languages: string[],
+    signal: AbortSignal,
+  ) {
     const body = new FormData();
     body.append("audio", recording, "speech.wav");
+    body.append("turn", String(turn));
     for (const language of languages) body.append("languages[]", language);
     const url = `${this.url}/utterances`;
     const { text } = await this.#post<{ text: string }>(url, body, signal);
@@ -150,7 +163,7 @@ export class MedispeakSession {
 
   async #renew() {
     const { token } = await read<{ token: string }>(
-      callCare(`${SESSIONS}/${this.id}/token`, { method: "POST" }),
+      callCare(`${SESSIONS}/${this.careId}/token`, { method: "POST" }),
     );
     this.token = token;
   }

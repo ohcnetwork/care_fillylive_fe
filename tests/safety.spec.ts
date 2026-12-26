@@ -2,43 +2,16 @@ import type { Page } from "@playwright/test";
 
 import {
   API_URL,
+  catchSaves,
   drawn,
   expect,
   filly,
   openLocations,
+  reachSave,
   startCall,
   test,
 } from "./care";
 import type { Model } from "./model";
-
-/** Catches what CARE would save, so these tests write to no database. */
-async function catchSaves(page: Page, status = 200) {
-  const saves: unknown[] = [];
-  await page.route("**/api/v1/facility/*/location/**", (route) => {
-    if (route.request().method() === "GET") return route.fallback();
-    saves.push(route.request().postDataJSON());
-    return route.fulfill({
-      status,
-      json:
-        status === 200
-          ? { id: "new", name: "Ward Seven" }
-          : { errors: [{ msg: "Name is taken" }] },
-    });
-  });
-  return saves;
-}
-
-/** Opens the form, fills it, and presses Create, which has to wait. */
-async function reachSave(model: Model) {
-  await model.calls("press", await model.control(/button "Add Location"/));
-  await model.calls("fill", {
-    fields: [
-      { ref: await model.ref(/textbox "Name"/), value: "Ward Seven" },
-      { ref: await model.ref(/combobox "Location Form"/), value: "Ward" },
-    ],
-  });
-  return model.calls("press", await model.control(/button "Create"/));
-}
 
 /** Adds something to CARE's page that saves the moment it is used. */
 async function addToPage(page: Page, html: string, event: string, delay = 0) {
@@ -334,10 +307,13 @@ test("saves when Yes is pressed, with CARE's dialog still open", async ({
 
   await filly(page).getByRole("button", { name: "Yes" }).click();
   await expect.poll(() => saves.length).toBe(1);
+  // Until then, the model is still waited for with what came before.
   await expect
-    .poll(() => model.told())
+    .poll(() => model.last())
     .toMatch(/pressed Yes on the screen[^]*CARE accepted the change/);
-  await model.asked();
+  expect(await model.summary()).toBe(
+    "The clinician pressed Yes. Pressed: Create. CARE accepted the change.",
+  );
 });
 
 test("leaves it when No is pressed", async ({ page, model }) => {
@@ -349,6 +325,8 @@ test("leaves it when No is pressed", async ({ page, model }) => {
   await expect(filly(page).getByRole("alert")).toBeHidden();
   await expect(page.getByRole("dialog")).toBeVisible();
   await model.answers("yes");
+  await model.asked();
+  expect(await model.summary()).toBe("The clinician pressed No.");
   expect(await model.calls("confirm")).toContain("Nothing is waiting");
   expect(saves).toHaveLength(0);
 });
@@ -378,6 +356,21 @@ test("asks for a press when the yes could not be written out", async ({
   await expect(filly(page).getByRole("alert")).toBeVisible();
 });
 
+test("keeps asking when the page is only touched", async ({ page, model }) => {
+  const saves = await catchSaves(page);
+  await startCall(page, model);
+  await reachSave(model);
+  const card = filly(page).getByRole("alert");
+  // Like taking a picture of the screen, and clicking beside everything.
+  await page.keyboard.press("Meta+Shift");
+  await page.getByRole("dialog").getByRole("heading").first().click();
+  await expect(card).toBeVisible();
+
+  await model.answers("yes");
+  expect(await model.calls("confirm")).toContain("CARE accepted the change");
+  expect(saves).toHaveLength(1);
+});
+
 test("a yes does not carry over to another page", async ({ page, model }) => {
   const saves = await catchSaves(page);
   await startCall(page, model);
@@ -389,7 +382,9 @@ test("a yes does not carry over to another page", async ({ page, model }) => {
   await expect(page.getByRole("dialog")).toBeHidden();
 
   await model.answers("yes");
-  expect(await model.calls("confirm")).toContain("The screen has changed");
+  expect(await model.calls("confirm")).toContain(
+    "Nothing was pressed: the screen has changed",
+  );
   expect(saves).toHaveLength(0);
 });
 

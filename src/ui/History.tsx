@@ -87,7 +87,7 @@ function Row({
   const { t, i18n } = useTranslation();
   const [isOpen, setIsOpen] = useState(false);
   const [asking, setAsking] = useState<"delete" | "patient" | null>(null);
-  const { sessionId, segments, from, isDone } = recording;
+  const { sessionId, segments, from, isInForm, isDone } = recording;
   const when = new Date(recording.startedAt).toLocaleString(i18n.language, {
     day: "numeric",
     month: "short",
@@ -132,15 +132,17 @@ function Row({
   else
     actions = (
       <div className="flex flex-wrap items-center gap-2">
-        <Button
-          look="ink"
-          size="small"
-          className="flex-1"
-          onClick={() => (isOfAnother ? setAsking("patient") : void use())}
-        >
-          <RotateCcw aria-hidden />
-          {t("fillylive__history_use")}
-        </Button>
+        {isInForm && (
+          <Button
+            look="ink"
+            size="small"
+            className="flex-1"
+            onClick={() => (isOfAnother ? setAsking("patient") : void use())}
+          >
+            <RotateCcw aria-hidden />
+            {t("fillylive__history_use")}
+          </Button>
+        )}
         <Button look="quiet" size="small" onClick={() => setAsking("delete")}>
           <Trash2 aria-hidden />
           {t("fillylive__delete")}

@@ -1,14 +1,18 @@
 import type { Page } from "@playwright/test";
 
-import { expect, filly, openLocations, startCall, test } from "./care";
+import {
+  catchSaves,
+  expect,
+  filly,
+  openLocations,
+  openOverview,
+  startCall,
+  status,
+  test,
+} from "./care";
 import type { Model } from "./model";
 
 /** What Filly's corner says it is doing. An answer is a status as well. */
-const status = (page: Page) =>
-  filly(page)
-    .getByRole("region", { name: "Call with Filly" })
-    .getByRole("status");
-
 test("writes out what was said, then does it step by step", async ({
   page,
   model,
@@ -68,6 +72,7 @@ test.describe("on a form that saves", () => {
     await model.hears("Add a ward called ward seven");
     await model.decides(["press", await add(model)]);
     expect(await model.last()).toContain("Not pressed yet");
+    expect(await model.summary()).toBe("Not pressed yet: Create.");
     await model.writes("Create it?");
     await expect(filly(page).getByRole("alert")).toContainText("“Create”?");
 
@@ -80,6 +85,9 @@ test.describe("on a form that saves", () => {
     // A plain yes needs no model to be understood.
     await model.answers("Yes");
     expect(await model.last()).toContain("CARE accepted the change");
+    expect(await model.summary()).toBe(
+      "Pressed: Create. CARE accepted the change.",
+    );
     expect(saves).toEqual(["Ward Seven"]);
   });
 
@@ -109,6 +117,13 @@ test("writes it out in a pause, and again when they go on", async ({
   expect(model.superseded).toBeGreaterThan(0);
   // Not once more for the silence that ends it.
   expect(model.utterances).toHaveLength(1);
+
+  // Medispeak can tell that it was all the same speech.
+  expect(new Set(model.turns)).toEqual(new Set(["0"]));
+  await model.writes("Which form?");
+  await model.hears("Vitals");
+  await model.asked();
+  expect(model.turns.at(-1)).toBe("1");
 });
 
 test.describe("asked for something plain", () => {
@@ -173,7 +188,7 @@ test.describe("asked for something plain", () => {
     await model.hears("Set the pulse to 84");
     await model.asked();
     await model.hears("Discard it");
-    expect(await model.last()).toBe("Discard it");
+    await expect.poll(() => model.last()).toBe("Discard it");
     await expect(page).not.toHaveTitle(/Pressed/);
   });
 });
@@ -189,13 +204,13 @@ test("starts over when more is said while it thinks", async ({
   await model.asked();
 
   await model.hears("and temperature 99");
-  const { items } = await model.asked();
+  const said = async () => {
+    const { items } = await model.asked();
+    const mine = items.filter(({ role }) => role === "user");
+    return mine.map(({ content }) => content![0].text);
+  };
+  await expect.poll(said).toEqual(["Pulse 84", "and temperature 99"]);
   await model.writes("Which form?");
-  const said = items.filter(({ role }) => role === "user");
-  expect(said.map(({ content }) => content![0].text)).toEqual([
-    "Pulse 84",
-    "and temperature 99",
-  ]);
   await expect(filly(page).getByText("Which form?")).toBeVisible();
 });
 
@@ -228,7 +243,8 @@ test("sends long speech in pieces that every speech model takes", async ({
   test.slow();
   await openLocations(page, facilityId);
   await startCall(page);
-  await model.hears("A long story");
+  model.finds("A long story");
+  await model.talk();
   // With breaths too short to end it.
   for (let breath = 0; breath < 25; breath++) {
     await page.waitForTimeout(300);
@@ -241,8 +257,99 @@ test("sends long speech in pieces that every speech model takes", async ({
     (form) => form.length / BYTES_PER_SECOND,
   );
   expect(lengths).toHaveLength(2);
+  expect(model.turns.sort()).toEqual(["0", "1"]);
   expect(Math.max(...lengths)).toBeLessThan(29);
   expect(lengths[0] + lengths[1]).toBeGreaterThan(30);
+});
+
+test("goes on filling while the clinician speaks, unless they say stop", async ({
+  page,
+  model,
+  facilityId,
+}) => {
+  await openLocations(page, facilityId);
+  await startCall(page, model);
+  await model.calls("press", await model.control(/button "Add Location"/));
+  const kind = await model.ref(/combobox "Location Form"/);
+  const name = await model.ref(/textbox "Name"/);
+  // Enough to be still at it when they speak.
+  const fields = ["Ward", "Wing", "Level", "Site"].flatMap((one) => [
+    { ref: kind, value: one },
+    { ref: name, value: `${one} Six` },
+  ]);
+
+  let id = await model.asks("fill", { fields });
+  await model.hears("The name is Ward Seven.");
+  const result = await model.answerTo(id);
+  // The last of them went in as well.
+  expect(result).toContain('textbox "Name" = "Site Six"');
+  // In the order it happened, and asked for once.
+  const last = (await model.asked()).items.slice(-2);
+  expect(last.map(({ type }) => type)).toEqual([
+    "function_call_output",
+    "message",
+  ]);
+  expect(await model.last()).toBe("The name is Ward Seven.");
+
+  // Their words are only known a while after they started speaking.
+  id = await model.asks("fill", {
+    fields: Array.from({ length: 5 }, () => fields).flat(),
+  });
+  await model.hears("Hold on, that is the wrong location.");
+  expect(await model.answerTo(id)).toContain("Stopped part-way");
+});
+
+test("saves nothing before it has heard what was said meanwhile", async ({
+  page,
+  model,
+  facilityId,
+}) => {
+  await openLocations(page, facilityId);
+  const saves = await catchSaves(page);
+  await startCall(page, model);
+  await model.calls("press", await model.control(/button "Add Location"/));
+  const kind = await model.ref(/combobox "Location Form"/);
+  const name = await model.ref(/textbox "Name"/);
+  const fields = ["Ward", "Wing", "Level", "Site", "Ward"].flatMap((one) => [
+    { ref: kind, value: one },
+    { ref: name, value: `${one} Six` },
+  ]);
+  const save = await model.control(/button "Create"/);
+  const decide = () => model.decides(["fill", { fields }], ["press", save]);
+
+  let [, press] = await decide();
+  await model.hears("Name it Ward Nine and create it.");
+  expect(await model.answerTo(press)).toContain("Not done: the clinician");
+  expect(await model.last()).toBe("Name it Ward Nine and create it.");
+
+  // A noise only puts it off.
+  [, press] = await decide();
+  await model.hears("");
+  const answer = await model.answerTo(press);
+  if (answer.includes("Not done"))
+    expect(model.told()).toContain("That was only noise");
+  expect(saves).toHaveLength(0);
+});
+
+test("goes on with what a noise stopped", async ({
+  page,
+  model,
+  read,
+  facilityId,
+}) => {
+  await openOverview(page, facilityId, read);
+  await startCall(page, model);
+  const id = await model.asks("read_tabs");
+  await model.hears("");
+  expect(await model.answerTo(id)).toContain("Stopped part-way");
+  expect(model.told()).toContain("That was only noise");
+
+  // Nothing was stopped by this one.
+  const before = model.steps;
+  await model.writes("Which form is it?");
+  await model.hears("");
+  await page.waitForTimeout(2_000);
+  expect(model.steps).toBe(before);
 });
 
 test("hears nothing while the microphone is off", async ({

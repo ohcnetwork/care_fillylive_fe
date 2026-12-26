@@ -1,9 +1,17 @@
-import { throwIfInterrupted, wait } from "@/lib/abort";
+import { TAKEN_OVER, throwIfInterrupted, wait } from "@/lib/abort";
 import type { Host } from "@/lib/host";
 import { Problem } from "@/lib/problem";
 import { mentions, quotes, simplify } from "@/lib/text";
-import { click, fill, focusOn, showFocus } from "@/page/act";
+import {
+  checkNew,
+  click,
+  fill,
+  focusOn,
+  isListed,
+  showFocus,
+} from "@/page/act";
 import { isDisabled, isField, isSecret, valueOf } from "@/page/controls";
+import type { Listed } from "@/page/entries";
 import type { Control, Page } from "@/page/page";
 import { bringIntoView } from "@/page/places";
 import { settle } from "@/page/settle";
@@ -49,7 +57,9 @@ export interface Rules {
 }
 
 type Saved = () => SaveResult | null;
-type Undo = (signal: AbortSignal) => Promise<string>;
+export type Undo = (signal: AbortSignal) => Promise<string>;
+/** Takes the undo of a change, and the fields that it changes back. */
+export type Keep = (undo: Undo, fields: Element[]) => void;
 
 export const APPROVAL_MS = 30_000;
 const MAX_UNDO = 20;
@@ -62,6 +72,19 @@ const SAVED: Record<SaveResult, string> = {
   unknown:
     "CARE has not answered yet, so it is NOT known whether this worked. Do not press again; look first.",
 };
+
+export const SAVES = Object.values(SAVED);
+
+const FILLED = "Filled, and read back.";
+export const isFilled = (result: string) => result.startsWith(FILLED);
+
+/** `kept` is what was left as it is. */
+export const undone = (kept: string[]) =>
+  kept.length ? "Not all of it was undone." : "Undone.";
+
+/** Told when something else is undone. Taking it out can delete a record. */
+export const stillInList = (name: string) =>
+  `${JSON.stringify(name)} is still in its list. Take it out with the button in its row, or its menu.`;
 
 const said = (control: Control) => JSON.stringify(control.name || "a button");
 
@@ -77,15 +100,31 @@ const isMeant = ({ name, row }: Control, given: string) =>
 
 const keyOf = ({ role, name, row }: Control) => `${role} ${name} ${row}`;
 
-/** Something was filled in: what the field showed before, and what it should. */
-interface Filled {
+/** What a field showed before something was filled in. */
+interface Before {
   control: Control;
   was: string;
+}
+
+/** Something was filled in, and what the field should show now. */
+interface Filled extends Before {
   wanted: string;
   /** Went in without a problem, as far as filling it goes. */
   done: boolean;
-  /** Where a date went that was typed in a box that has closed since. */
-  shownBy?: HTMLElement | null;
+  /** Where it went, when the field itself does not show it. */
+  by?: HTMLElement | null;
+  /** What was chosen for it in a list. */
+  chosen?: string;
+  isEntry?: boolean;
+}
+
+export interface Field {
+  ref: string;
+  value: string;
+  /** It adds an entry to a list, which is called this. */
+  isEntry?: boolean;
+  /** What is in that list. */
+  entries?: Listed[];
 }
 
 /**
@@ -107,6 +146,10 @@ export class Gate {
   #undo: Undo[] = [];
   /** The last action that changed nothing, and how often it was tried. */
   #futile = { key: "", times: 0 };
+  /** Which of the fields filled last do not show what they should, by place. */
+  readonly unfilled = new Set<number>();
+  /** What was last chosen in a list. */
+  chosen = "";
 
   constructor(
     private readonly page: Page,
@@ -135,12 +178,13 @@ export class Gate {
     const found = this.#find(ref);
     if (!isMeant(found, name))
       throw new Problem(
-        `Nothing was pressed: ${ref} is ${saidFully(found)}, not ${JSON.stringify(name)}. Look up the right reference.`,
+        `Nothing was pressed: ${ref} is ${saidFully(found)}, not ${JSON.stringify(name)}. What there is with that name:\n${this.page.look(name)}`,
       );
     if (isDisabled(found.element))
       throw new Problem(
         `Nothing was pressed: CARE has ${said(found)} switched off for now. Something else has to be filled in or chosen first.`,
       );
+    if (found.role === "option") checkNew(found.element);
     this.dismiss();
     const control = await this.#reach(ref, signal);
     switch (riskOf(control, this.host.i18n)) {
@@ -156,12 +200,21 @@ export class Gate {
     }
   }
 
-  async fill(fields: { ref: string; value: string }[], signal: AbortSignal) {
+  /** With `keep`, undoing it is up to whoever asked for it. */
+  async fill(
+    fields: Field[],
+    signal: AbortSignal,
+    keep: Keep = (undo) => this.remember(undo),
+  ) {
     this.dismiss();
+    this.chosen = "";
+    this.unfilled.clear();
+    fields.forEach((_, i) => this.unfilled.add(i));
+    const before = this.#fieldsNow();
     const filled: Filled[] = [];
     const problems: string[] = [];
     try {
-      for (const { ref, value } of fields) {
+      for (const { ref, value, isEntry, entries } of fields) {
         const control = await this.#reach(ref, signal);
         const { element, name } = control;
         if (isSecret(element))
@@ -172,11 +225,15 @@ export class Gate {
           was: valueOf(element) ?? "",
           wanted: value,
           done: false,
+          isEntry,
         };
         filled.push(one);
-        one.shownBy =
-          (await this.#fill(element as HTMLElement, value, signal)) ?? null;
-        one.done = true;
+        const shown = await this.#fill(element as HTMLElement, value, signal, {
+          isEntry,
+          entries,
+        });
+        Object.assign(one, shown, { done: true });
+        this.chosen = one.chosen ?? "";
         // A field that saves by itself does so right away.
         await wait(0, signal);
         if (this.#approval) break;
@@ -187,7 +244,16 @@ export class Gate {
       problems.push(error.message);
     } finally {
       await settle(this.host, signal, () => this.#approval !== null);
-      if (!this.#approval) this.#rememberFields(filled);
+      if (!this.#approval)
+        this.#rememberFields(
+          filled,
+          // What the clinician changed by hand is theirs.
+          signal.reason === TAKEN_OVER ? [] : before,
+          keep,
+        );
+      filled.forEach((one, i) => {
+        if (one.done && this.#isIn(one)) this.unfilled.delete(i);
+      });
     }
     if (this.#approval) return this.#approval.brief;
     const last = filled.at(-1)?.control.element;
@@ -195,34 +261,44 @@ export class Gate {
 
     for (const { ref } of fields.slice(filled.length))
       problems.push(`${ref} was not filled.`);
-    const added: string[] = [];
-    for (const { control, was, wanted, shownBy, done } of filled) {
-      // A date was checked where it went.
-      if (!done || shownBy) continue;
+    for (const one of filled) {
+      if (!one.done || this.#isIn(one)) continue;
+      const { control, wanted } = one;
       const shown = this.#valueOf(control);
-      if (shown === null)
-        problems.push(
-          `${said(control)} could not be read back. Look at the screen.`,
-        );
-      else if (control.role === "combobox" && !was && !shown)
-        added.push(
-          `${control.ref} ${said(control)} is empty again, as one that adds to a list is. Check that ${JSON.stringify(wanted)} is in the list now.`,
-        );
-      else if (!matches(control, shown, wanted))
-        problems.push(
-          `${control.ref} ${said(control)} shows ${JSON.stringify(shown)}, not ${JSON.stringify(wanted)}.`,
-        );
+      problems.push(
+        shown === null
+          ? `${said(control)} could not be read back. Look at the screen.`
+          : `${control.ref} ${said(control)} shows ${JSON.stringify(shown)}, not ${JSON.stringify(wanted)}.`,
+      );
     }
+    const isAll = !problems.length;
     return this.#report(
-      problems.length ? "Check these fields:" : "Filled, and read back.",
-      [...problems, ...added],
+      isAll ? FILLED : "Not all of it was filled in:",
+      problems,
+    );
+  }
+
+  /** Whether CARE shows it now. What went somewhere else was checked there. */
+  #isIn({ control, was, wanted, by, isEntry, chosen = wanted }: Filled) {
+    if (by) return true;
+    const shown = this.#valueOf(control);
+    if (shown === null) return false;
+    // The box that adds to a list is empty again after it.
+    if (isEntry) return !shown;
+    if (control.role === "combobox" && !was && !shown)
+      return isListed(control.element, chosen);
+    return (
+      matches(control, shown, wanted) || simplify(shown) === simplify(chosen)
     );
   }
 
   /** The spoken yes. The model reports it; what was heard has to back it up. */
   async confirm(turn: Turn | null, signal: AbortSignal) {
     const approval = this.#approval;
-    if (!approval) throw new Problem("Nothing is waiting for a yes.");
+    if (!approval)
+      throw new Problem(
+        "Nothing is waiting for a yes any more. If they still want it, press the button again. There is no need to look first.",
+      );
     if (!this.rules.spokenYes)
       throw new Problem(
         "A spoken yes does not count here. Ask them to press Yes on the screen.",
@@ -255,7 +331,9 @@ export class Gate {
       return this.#outcome("Sent.", control, signal, saved);
     }
     if (this.page.place(control.element) !== place)
-      throw new Problem("The screen has changed. Look again before pressing.");
+      throw new Problem(
+        "Nothing was pressed: the screen has changed. Look again before pressing.",
+      );
     return this.#press(control, signal, this.#writes.allow());
   }
 
@@ -294,16 +372,25 @@ export class Gate {
   }
 
   async undo(signal: AbortSignal) {
-    const undo = this.#undo.pop();
+    const undo = this.#undo.at(-1);
     if (!undo) throw new Problem("There is nothing left to undo.");
     this.dismiss();
-    return undo(signal);
+    try {
+      return await undo(signal);
+    } finally {
+      // One that was stopped half-way is what the next one goes on with.
+      if (!signal.aborted)
+        this.#undo = this.#undo.filter((one) => one !== undo);
+    }
   }
 
   #find(ref: string) {
     const control = this.page.resolve(ref);
+    // With what there is, the next step needs no look first.
     if (!control)
-      throw new Problem(`${ref} is not on the screen any more. Look again.`);
+      throw new Problem(
+        `Nothing was done with ${ref}: it is not on the screen any more. The screen now:\n${this.page.look()}`,
+      );
     return control;
   }
 
@@ -385,9 +472,14 @@ export class Gate {
     this.#writes.hold();
   }
 
-  #fill(element: HTMLElement, value: string, signal: AbortSignal) {
-    const { queryClient } = this.host;
-    return fill(element, value, signal, () => queryClient.isFetching() > 0);
+  #fill(
+    element: HTMLElement,
+    value: string,
+    signal: AbortSignal,
+    entry: Pick<Field, "isEntry" | "entries"> = {},
+  ) {
+    const isLoading = () => this.host.queryClient.isFetching() > 0;
+    return fill(element, value, { signal, isLoading, ...entry });
   }
 
   /** The control, once the clinician has seen Filly's pointer arrive at it. */
@@ -410,7 +502,7 @@ export class Gate {
     const { times } = this.#futile;
     if (this.#futile.key === keyOf(control) && times >= 2)
       throw new Problem(
-        `Pressing ${said(control)} changed nothing twice. Tell the clinician instead of trying again.`,
+        `Not pressed again: ${said(control)} changed nothing twice. Tell the clinician instead of trying again.`,
       );
     throwIfInterrupted(signal);
 
@@ -475,36 +567,85 @@ export class Gate {
     return now ? (valueOf(now) ?? "") : null;
   }
 
-  #rememberFields(filled: Filled[]) {
-    const changed = filled
-      .map((one) => ({ ...one, now: this.#valueOf(one.control) }))
-      .filter(({ was, now }) => now !== null && was !== now);
-    if (!changed.length) return;
+  /** What each field on the screen shows now, from top to bottom. */
+  #fieldsNow(): Before[] {
+    return this.page
+      .controls()
+      .filter(({ element }) => isField(element) && !isSecret(element))
+      .map((control) => ({ control, was: valueOf(control.element) ?? "" }));
+  }
 
-    this.remember(async (signal) => {
-      const kept: string[] = [];
-      for (const { control, was, now } of changed.reverse()) {
+  /**
+   * `before` is what the screen showed. CARE changes some fields because of
+   * another one, like how long when how often changes, and those go back too.
+   */
+  #rememberFields(filled: Filled[], before: Before[], keep: Keep) {
+    const all = [...before, ...filled].filter(
+      ({ control }, i, every) =>
+        every.findIndex((one) => one.control.element === control.element) === i,
+    );
+    const isOwn = ({ control }: Before) =>
+      filled.some((one) => one.control.element === control.element);
+    const changed = all
+      .map((one) => ({ ...one, now: this.#valueOf(one.control) }))
+      .filter(
+        (one) => one.was !== one.now && (one.now !== null || !isOwn(one)),
+      );
+    // The box that adds to a list shows nothing before and after.
+    const inLists = filled.filter(
+      ({ control, was, chosen }) =>
+        control.role === "combobox" &&
+        chosen &&
+        !was &&
+        !this.#valueOf(control),
+    );
+    if (!changed.some(isOwn) && !inLists.length) return;
+
+    const undo = async (signal: AbortSignal) => {
+      const kept = inLists.map(({ chosen = "" }) => stillInList(chosen));
+      const back = changed.filter(({ control, was, now }) => {
+        const shown = this.#valueOf(control);
+        if (shown === was) return false;
         // Whoever typed there since then meant it.
-        if (this.#valueOf(control) !== now) {
+        if (shown !== now)
           kept.push(`${said(control)} has changed since, so it was left.`);
-          continue;
-        }
-        if (control.role === "combobox" && !was) {
+        else if (now !== null && control.role === "combobox" && !was)
           kept.push(`${said(control)} was empty; the clinician clears it.`);
-          continue;
+        else return true;
+        return false;
+      });
+      // Putting one back can change the next, so look again at the end.
+      for (let round = 0; round < 2; round++)
+        for (const { control, was } of back) {
+          if (this.#approval) break;
+          const field = this.page.resolve(control.ref);
+          if (!field || valueOf(field.element) === was) continue;
+          await wait(this.#aim(field), signal);
+          throwIfInterrupted(signal);
+          this.#begin(field, `${control.name}: ${was}`);
+          try {
+            await this.#fill(field.element as HTMLElement, was, signal);
+          } catch (error) {
+            // Told below, with what it shows instead.
+            if (!(error instanceof Problem)) throw error;
+          }
+          await settle(this.host, signal, () => this.#approval !== null);
+          throwIfInterrupted(signal);
         }
-        const element = control.element.isConnected
-          ? control.element
-          : this.#find(control.ref).element;
-        const field = { ...control, element };
-        this.#aim(field);
-        this.#begin(field, `${control.name}: ${was}`);
-        await this.#fill(element as HTMLElement, was, signal);
-      }
-      await settle(this.host, signal, () => this.#approval !== null);
       if (this.#approval) return this.#approval.brief;
-      return this.#report("Undone.", kept);
-    });
+      for (const { control, was } of back) {
+        const shown = this.#valueOf(control);
+        if (shown !== was && (shown !== null || was))
+          kept.push(
+            `${said(control)} showed ${JSON.stringify(was)} before, and ${shown === null ? "is not on the screen any more" : `now shows ${JSON.stringify(shown)}`}. Tell the clinician.`,
+          );
+      }
+      return this.#report(undone(kept), kept);
+    };
+    keep(
+      undo,
+      changed.map(({ control }) => control.element),
+    );
   }
 }
 

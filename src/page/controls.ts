@@ -33,6 +33,11 @@ export const CONTROLS = [
   "[role=textbox]",
 ].join(", ");
 
+/** Whether a click there does something. Not all that does is a control. */
+export const isUsable = (element: Element) =>
+  !!element.closest(`${CONTROLS}, label`) ||
+  getComputedStyle(element).cursor === "pointer";
+
 const ROLES: Record<string, Role> = {
   link: "link",
   tab: "tab",
@@ -97,6 +102,16 @@ export function isOn(element: Element) {
   return element.getAttribute("aria-checked") === "true";
 }
 
+/** CARE's box for an amount: a number is typed, and its unit is picked below. */
+export const isAmount = (element: Element) =>
+  element.matches("input[role=combobox][inputmode=decimal]");
+
+export function unitIn(element: Element) {
+  const group = element.closest("[data-slot=input-group]");
+  const beside = group?.querySelectorAll("[data-slot=input-group-addon]") ?? [];
+  return tidy([...beside].map(wordsIn).join(" "));
+}
+
 /** What a field currently shows, or null for something that holds no value. */
 export function valueOf(element: Element): string | null {
   if (isSecret(element)) return null;
@@ -107,7 +122,10 @@ export function valueOf(element: Element): string | null {
         ? element.value
         : (element.textContent ?? "");
     case "combobox": {
-      if (element instanceof HTMLInputElement) return element.value;
+      if (element instanceof HTMLInputElement)
+        return element.value && isAmount(element)
+          ? tidy(`${element.value} ${unitIn(element)}`)
+          : element.value;
       if (element instanceof HTMLSelectElement)
         return element.selectedOptions[0]?.textContent ?? "";
       return element.matches(EMPTY) || element.querySelector(EMPTY)

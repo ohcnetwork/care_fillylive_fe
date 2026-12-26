@@ -13,25 +13,31 @@ import {
 } from "@ricky0123/vad-web/dist/real-time-vad";
 import { encodeWAV } from "@ricky0123/vad-web/dist/utils";
 
+import { PIECE_TYPE, SAMPLE_RATE } from "@/voice/wav";
+
 const MODEL = "v5";
 const MODEL_FILE = "silero_vad_v5.onnx";
-export const SAMPLE_RATE = 16_000;
 /** What the model takes at once. */
 const FRAME = 512;
 
 /** What counts as speech, in a microphone as in a recording. */
 const SPEECH: FrameProcessorOptions = {
   ...getDefaultRealTimeVADOptions(MODEL),
-  /** A pause this long ends what is being said. Dictation has shorter ones. */
-  redemptionMs: 800,
+  /**
+   * A pause this long ends what is being said. Whoever goes on after it is no
+   * trouble: that is taken together with what they said before.
+   */
+  redemptionMs: 600,
   /** Shorter sounds are a cough or a door. */
   minSpeechMs: 250,
   /** Kept from before speech was noticed, so its first sound is not cut off. */
   preSpeechPadMs: 400,
+  /** What is being said when listening stops still counts as said. */
+  submitUserSpeechOnPause: true,
 };
 
-/** After this much silence it is written out already, in case that was all. */
-const EARLY_MS = 300;
+/** After this much silence Filly gets to work already, in case that was all. */
+const EARLY_MS = 150;
 /** Not for long dictation, where every pause would send all of it again. */
 const MAX_EARLY_MS = 10_000;
 const FRAME_MS = (FRAME / SAMPLE_RATE) * 1_000;
@@ -57,7 +63,7 @@ function configure({ env }: typeof ort) {
 
 const wavOf = (samples: Float32Array) =>
   new Blob([encodeWAV(samples, 1, SAMPLE_RATE, 1, 16)], {
-    type: "audio/wav",
+    type: PIECE_TYPE,
   });
 
 /** Cuts long speech where it is quietest, which is seldom inside a word. */

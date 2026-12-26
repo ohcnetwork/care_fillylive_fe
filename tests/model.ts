@@ -5,7 +5,7 @@ import { installVoice } from "./voice";
 export const MEDISPEAK_URL = "http://medispeak.test/api/v2";
 const RESPONSES = `${MEDISPEAK_URL}/scribe_sessions/s1/responses`;
 
-/** Silence between two things said. After 0.8 seconds the first one is over. */
+/** Silence between two things said. After 0.6 seconds the first one is over. */
 const PAUSE_MS = 1_500;
 
 /** Some tools take long, but nobody should wait longer than they do. */
@@ -22,6 +22,7 @@ interface Item {
   content?: { text: string }[];
   call_id?: string;
   output?: string;
+  summary?: string;
 }
 
 /** What Medispeak is asked for: the next step of a conversation. */
@@ -57,12 +58,16 @@ export class Model {
   session: { mode: string; language: string[] } | null = null;
   /** What was sent to be written out, as raw form data. */
   utterances: string[] = [];
+  /** The number that each of those came with, also those sent too early. */
+  turns: string[] = [];
   /** How often a pause was not the end, so that more was sent after it. */
   superseded = 0;
   /** The tokens that were used. */
   tokens: string[] = [];
   /** How many steps the model was asked for. */
   steps = 0;
+  /** How often something was sent to be written out, or refused. */
+  #sent = 0;
   /** Set to refuse the next request, or every one. */
   refuse: { status: number; code?: string; once?: boolean } | null = null;
   #words: (string | null)[] = [];
@@ -96,6 +101,7 @@ export class Model {
       if (request.method() === "OPTIONS")
         return route.fulfill({ headers: CORS });
       this.tokens.push(request.headers().authorization);
+      if (request.url() !== RESPONSES) this.#sent++;
       if (this.refuse) {
         const { status, code, once } = this.refuse;
         if (once) this.refuse = null;
@@ -117,6 +123,7 @@ export class Model {
     const last = this.utterances.at(-1);
     const before = last && soundIn(last);
     const now = soundIn(form);
+    this.turns.push(/name="turn"\s+(\d+)/.exec(form)![1]);
     if (before && now.startsWith(before)) {
       if (now.length > before.length) this.superseded++;
       this.utterances.pop();
@@ -144,7 +151,12 @@ export class Model {
     // Any sooner, and it would still be part of the last thing they said.
     const quiet = Date.now() - this.#lastTalk;
     if (quiet < PAUSE_MS) await this.page.waitForTimeout(PAUSE_MS - quiet);
+    const sent = this.#sent;
     await this.talk(ms);
+    if (words === "") return;
+    await expect
+      .poll(() => this.#sent, { message: "it was heard", ...OFTEN })
+      .toBeGreaterThan(sent);
   }
 
   /** Their answer to a question, after the time it takes to react. */
@@ -169,6 +181,13 @@ export class Model {
       .at(-1)!
       .matchAll(/name="languages\[\]"\s+(\w+)/g);
     return [...fields].map(([, code]) => code);
+  }
+
+  /** What the hospital can keep about the last thing Filly did. */
+  async summary() {
+    const { items } = await this.asked();
+    return items.findLast(({ type }) => type === "function_call_output")!
+      .summary;
   }
 
   /** Whether the model is being waited for. */
@@ -232,7 +251,9 @@ export class Model {
       type: "function_call",
       name,
       call_id: `call_${++this.#ids}`,
-      arguments: JSON.stringify(args),
+      arguments: JSON.stringify(
+        name === "fill_form" ? { no_place: [], ...args } : args,
+      ),
     }));
     await this.#answer(output);
     return output.map(({ call_id }) => call_id);

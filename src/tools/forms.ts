@@ -1,13 +1,41 @@
 import { throwIfInterrupted, wait } from "@/lib/abort";
+import type { Host } from "@/lib/host";
 import { Problem } from "@/lib/problem";
 import { createStore } from "@/lib/store";
-import { quotes } from "@/lib/text";
-import { isDateButton, isTypedIn, roleOf } from "@/page/controls";
+import { quotes, simplify } from "@/lib/text";
+import { careUser, fullNameOf } from "@/lib/user";
+import { isDateButton, isDisabled, isTypedIn, roleOf } from "@/page/controls";
+import {
+  type Listed,
+  hasEntry,
+  inListAlready,
+  isNumber,
+  rowOfEntry,
+  sameAs,
+  startsWith,
+  wordsOf,
+} from "@/page/entries";
 import { wordsIn } from "@/page/names";
-import type { Page } from "@/page/page";
-import { adderIn, answerIn, questionBlock, unitOf } from "@/page/questions";
-import type { Gate } from "@/safety/gate";
-import { isList, rules } from "@/tools/guide";
+import type { Control, Page } from "@/page/page";
+import {
+  adderIn,
+  answerIn,
+  buttonIn,
+  questionBlock,
+  unitOf,
+} from "@/page/questions";
+import {
+  type Field,
+  type Gate,
+  type Keep,
+  type Undo,
+  isFilled,
+  stillInList,
+  undone,
+} from "@/safety/gate";
+import { inEnglish } from "@/safety/labels";
+import { type Booking, book, bookedOf } from "@/tools/booking";
+import { isList, isMedicine, rules } from "@/tools/guide";
 
 type ActionResult = { ok: true; data?: unknown } | { ok: false; error: string };
 
@@ -58,8 +86,12 @@ export interface Answer {
   id: string;
   values: Scalar[];
   note?: string;
-  /** For a new entry in a list: the day it began. */
+  /** For an entry in a list: the day it began. */
   since?: string;
+  /** For an entry in a list: what goes in the fields of its row. */
+  rest?: { field: string; value: string }[];
+  /** For an appointment: the person, place or service it is with. */
+  with?: string;
   /** For a recording: the words in it that this answer comes from. */
   said?: string;
 }
@@ -75,11 +107,45 @@ function plain(value: unknown, type: string): Scalar {
     : `${day}T${pad(value.getHours())}:${pad(value.getMinutes())}`;
 }
 
+/** An entry in a list, as far as it says what it is and whether it counts. */
+interface Value {
+  medication?: { display?: string } | null;
+  requested_product_internal?: { name?: string } | null;
+  code?: { display?: string } | null;
+  status?: string;
+  verification_status?: string;
+}
+
+/** The entries in a list, by what CARE calls them. */
+const listedIn = ({ values }: Question) =>
+  ((values ?? []) as Value[]).flatMap((value): Listed[] => {
+    const { medication, requested_product_internal: product, code } = value;
+    const name = medication?.display || product?.name || code?.display;
+    const status = [value.status, value.verification_status];
+    return name ? [{ name, isVoid: status.includes("entered_in_error") }] : [];
+  });
+
+/** What came of filling a list. */
+interface Changed {
+  /** What was added to it, as CARE calls it. */
+  inLists: string[];
+  /** What was filled in for an entry that was there before. */
+  inRows: { name: string; undo: Undo }[];
+}
+
 /** A list opens the row it added before it can take another entry. */
 const ADDER_BACK_MS = 2_000;
+/** CARE may have to look something up before it adds an entry. */
+const IN_LIST_MS = 3_000;
 
 const isPlain = ({ type }: Question) =>
   !["structured", "display", "group"].includes(type);
+
+const isBooking = ({ structured_type }: Question) =>
+  structured_type === "appointment";
+
+/** What goes on record for an answer that is not in the form as given. */
+const NOT_AS_GIVEN = "not taken as given";
 
 const answersOf = ({ values, type }: Question) =>
   (values ?? []).map((value) => plain(value, type)).filter((v) => v !== "");
@@ -98,10 +164,13 @@ export class Forms {
     invoke: null,
     forms: "",
   };
+  /** What came of the answers given last, by place, where that is not plain. */
+  #came = new Map<number, string>();
 
   constructor(
     private readonly page: Page,
     private readonly gate: Gate,
+    private readonly host: Host,
   ) {}
 
   async read() {
@@ -129,17 +198,54 @@ export class Forms {
     ].join("\n");
   }
 
-  /** `recorded` is what was said, when that is all there is to go by. */
-  async fill(answers: Answer[], signal: AbortSignal, recorded?: string) {
+  /**
+   * These answers with the words of their questions. Once they are given, it
+   * also tells which of them are not in the form like that.
+   */
+  summarise(answers: Answer[]) {
+    const lines = answers.map(
+      ({ id, values, rest, note, since, with: who }) => {
+        const question = this.#entries.get(id)?.question.text ?? id;
+        const given = [
+          ...values,
+          who && `with ${who}`,
+          since && `since ${since}`,
+          ...(rest ?? []).map(({ field, value }) => `${field} ${value}`),
+          note,
+        ].filter((one) => one !== undefined && one !== "");
+        return `${question}: ${given.join(", ") || "nothing"}`;
+      },
+    );
+    return () =>
+      lines
+        .map((line, i) =>
+          this.#came.has(i) ? `${line} (${this.#came.get(i)})` : line,
+        )
+        .join("; ");
+  }
+
+  /**
+   * `recorded` is what was said, when that is all there is to go by. `noPlace`
+   * is what they said that the form does not ask for.
+   */
+  async fill(
+    answers: Answer[],
+    signal: AbortSignal,
+    { recorded, noPlace = [] }: { recorded?: string; noPlace?: string[] } = {},
+  ) {
     const before = this.#entries.size ? this.#entries : await this.#load();
     this.gate.dismiss();
     const problems: string[] = [];
     const taken: Entry[] = [];
     const notes: string[] = [];
-    const lists: { entry: Entry; answer: Answer }[] = [];
+    const lists: { entry: Entry; answer: Answer; i: number }[] = [];
+    const added: string[] = [];
+    const changes: Changed = { inLists: [], inRows: [] };
     let after = before;
+    this.#came.clear();
+    answers.forEach((_, i) => this.#came.set(i, NOT_AS_GIVEN));
     try {
-      for (const answer of answers) {
+      for (const [i, answer] of answers.entries()) {
         throwIfInterrupted(signal);
         const entry = this.#entries.get(answer.id) ?? before.get(answer.id);
         if (!entry) {
@@ -153,6 +259,20 @@ export class Forms {
           continue;
         }
         const { text, row_path } = entry.question;
+        if (isBooking(entry.question)) {
+          const { told, booked } = await this.#book(entry, answer, signal);
+          if (told)
+            (booked === null ? problems : added).push(`${answer.id}: ${told}`);
+          if (booked === null) continue;
+          this.#came.set(i, booked || "cleared");
+          taken.push(entry);
+          const buttons = questionBlock(text, row_path)?.querySelectorAll(
+            "button",
+          );
+          const slot = [...(buttons ?? [])].at(-1);
+          if (slot) await this.gate.visit(slot, signal);
+          continue;
+        }
         if (!isPlain(entry.question)) {
           if (!isList(entry.question.structured_type)) {
             problems.push(
@@ -160,8 +280,17 @@ export class Forms {
             );
             continue;
           }
+          if (
+            answer.values.length > 1 &&
+            (answer.rest?.length || answer.since)
+          ) {
+            problems.push(
+              `Nothing was put in ${answer.id}, because what goes in the row is about one entry. Give each of them an answer of its own.`,
+            );
+            continue;
+          }
           // Added last: it is slower, and brings new controls to the screen.
-          lists.push({ entry, answer });
+          lists.push({ entry, answer, i });
           continue;
         }
         const find = () => {
@@ -183,27 +312,41 @@ export class Forms {
           problems.push(`${answer.id}: ${error}`);
           continue;
         }
+        this.#came.delete(i);
         taken.push(entry);
         if (answer.note) notes.push(text);
         const shown = find();
         if (shown && !isTyped) await this.gate.visit(shown, signal);
       }
-    } finally {
       after = await this.#load();
+      for (const { entry, answer, i } of lists) {
+        const { told, isAdded, names } = await this.#add(
+          entry,
+          answer,
+          changes,
+          signal,
+        );
+        (isAdded ? added : problems).push(...told);
+        if (isAdded) this.#came.delete(i);
+        if (isAdded && names.length)
+          this.#came.set(i, `added as ${names.join(", ")}`);
+      }
+    } finally {
+      const now = await this.#load();
       // Compared later as CARE stored them, not as they were given.
       const undo = taken.map((entry) => ({
         entry,
-        now: this.#answersNow(after, entry),
+        now: this.#answersNow(now, entry),
       }));
-      if (undo.length) this.gate.remember(() => this.#restore(undo, notes));
+      if (undo.length || changes.inLists.length || changes.inRows.length)
+        this.gate.remember((again) =>
+          this.#restore(undo, notes, changes, again),
+        );
     }
 
     const changed = [...after.entries()]
       .filter(([ref, { line }]) => before.get(ref)?.line !== line)
       .map(([, entry]) => entry);
-    const added: string[] = [];
-    for (const { entry, answer } of lists)
-      added.push(...(await this.#add(entry, answer, signal)));
     return [
       problems.length ? "Not all answers were taken:" : "Answers taken.",
       ...problems,
@@ -212,50 +355,306 @@ export class Forms {
         ? `Noted at ${notes.map((text) => JSON.stringify(text)).join(", ")}.`
         : "",
       ...added,
+      noPlace.length
+        ? `Tell them in one sentence that this form has no place for ${noPlace.join(", ")}.`
+        : "",
       "Nothing is saved until the form is submitted.",
     ]
       .filter(Boolean)
       .join("\n");
   }
 
-  /** Adds entries to a list of records, which CARE only takes on the screen. */
+  /**
+   * Adds entries to a list of records, or fills in more of one that is there.
+   * CARE only takes either on the screen.
+   */
   async #add(
-    { question }: Entry,
-    { id, values, note, since }: Answer,
+    entry: Entry,
+    { id, values: given, note, since, rest }: Answer,
+    { inLists, inRows }: Changed,
     signal: AbortSignal,
   ) {
+    const now = () => (this.#entries.get(id) ?? entry).question;
+    // As it is now that the other answers are in.
+    const question = now();
+    const hidden = this.#condition({ ...entry, question });
     const told: string[] = [];
-    for (const value of values) {
-      const adder = await this.#adderBack(question, signal);
-      if (!adder)
-        return [
-          ...told,
-          `${id}: ${JSON.stringify(value)} was not added. Add it on the screen with fill and press.`,
-        ];
-      const before = this.#dates();
-      const fields = [{ ref: adder, value: String(value) }];
-      told.push(`${id}: ${await this.gate.fill(fields, signal)}`);
-      if (this.gate.approval) return told;
-      const began = this.#dates().find((ref) => !before.includes(ref));
-      if (since && began) {
-        const dated = [{ ref: began, value: since }];
-        told.push(`${id} since: ${await this.gate.fill(dated, signal)}`);
-      } else if (since)
-        told.push(
-          `${id} since: not filled in. Once the entry is added, fill ${since} in its row.`,
-        );
+    // A row has no place for a note as it is.
+    let isAdded = !note;
+    let hasNewRow = false;
+    /** What CARE calls them, where that is not what was given. */
+    const names: string[] = [];
+    // A new entry is taken out by the clinician, so its row is not undone.
+    const fill = async (
+      what: string,
+      fields: Field[],
+      keep: Keep = () => {},
+    ) => {
+      const result = await this.gate.fill(fields, signal, keep);
+      isAdded &&= isFilled(result);
+      told.push(`${what}: ${result}`);
+      return isFilled(result);
+    };
+    const fillRow = async (what: string, row: Control[], keep?: Keep) => {
+      const { fields, missing } = this.#inRow(row, rest, since);
+      if (fields.length) await fill(what, fields, keep);
+      if (!missing.length) return;
+      isAdded = false;
+      told.push(
+        `${id}: not filled in, because its row has no such field: ${missing.join(", ")}. Look at the row, and fill it there.`,
+      );
+    };
+    const hasMore = !!(rest?.length || since);
+    const listed = () => this.#listed(now());
+    // Without a name it is the only one, also counting those that can't be seen.
+    const only = now().values?.length === 1 ? listed() : [];
+    if (!given.length && !(hasMore && only.length)) {
+      const all = listed();
+      const which = all.length ? `, which is one of ${all.join("; ")}` : "";
+      told.push(
+        `Nothing was changed in ${id}. Give the name of the entry as the value${which}, and what they said about it as rest. What rest has no field for is changed in its row on the screen: press its name if it shows no fields, then use press and fill.`,
+      );
+      return { told, isAdded: false, names };
     }
-    told.push(
-      `${id}: ${note ? "The note was not taken. " : ""}What else they said about an entry goes in its own row now, with fill.`,
-    );
-    return told;
+    const values = given.length ? given : only;
+    for (const [i, value] of values.entries()) {
+      const name = String(value);
+      const there = hidden ? undefined : sameAs(listed(), name);
+      if (there && !hasMore) {
+        isAdded = false;
+        told.push(`${id}: ${inListAlready(there)}`);
+        continue;
+      }
+      if (there) {
+        const row = this.#rowIn(now(), there);
+        await fillRow(
+          `${id}, in the row of ${JSON.stringify(there)}`,
+          row,
+          (undo, fields) =>
+            inRows.push({ name: there, undo: this.#inSameRows(undo, fields) }),
+        );
+        if (this.gate.approval) return { told, isAdded, names };
+        continue;
+      }
+      const other = hidden ? undefined : this.#otherOf(now(), listed(), name);
+      if (other) {
+        isAdded = false;
+        told.push(
+          `${id}: Nothing was done with ${JSON.stringify(name)}, because ${JSON.stringify(other)} is in the list. If they mean that one, give its full name. If they want another one, give its strength too.`,
+        );
+        continue;
+      }
+      const adder = hidden ? null : await this.#adderBack(question, signal);
+      if (!adder) {
+        isAdded = false;
+        told.push(
+          `${id}: Not added: ${values
+            .slice(i)
+            .map((left) => JSON.stringify(left))
+            .join(", ")}${
+            hidden
+              ? `, because the question is hidden until ${hidden}. If they said so, answer that and this in one call. If not, ask them.`
+              : ". Add it on the screen with fill and press."
+          }`,
+        );
+        break;
+      }
+      const before = new Set(this.page.controls().map(({ ref }) => ref));
+      const count = now().values?.length ?? 0;
+      const entries = listedIn(now());
+      const isIn = await fill(id, [
+        { ref: adder, value: name, isEntry: true, entries },
+      ]);
+      if (this.gate.approval) return { told, isAdded, names };
+      if (!isIn) continue;
+      const { chosen } = this.gate;
+      const hasGrown = async () => {
+        await this.#load();
+        return (now().values?.length ?? 0) > count;
+      };
+      let isThere = await hasGrown();
+      for (let ms = 0; !isThere && ms < IN_LIST_MS; ms += 100) {
+        await wait(100, signal);
+        isThere = await hasGrown();
+        if (!isThere) throwIfInterrupted(signal);
+      }
+      if (!isThere) {
+        isAdded = false;
+        told.push(
+          `${id}: CARE did not add ${JSON.stringify(chosen)}. Look at the screen for why, like the same one under another name.`,
+        );
+        continue;
+      }
+      hasNewRow = true;
+      inLists.push(chosen);
+      told.push(
+        simplify(chosen) === simplify(name)
+          ? `${id}: ${JSON.stringify(chosen)} is in the list now.`
+          : `${id}: ${JSON.stringify(chosen)} is in the list now, as the only one that fits ${JSON.stringify(value)}. If they meant another, take it out and tell them.`,
+      );
+      if (simplify(chosen) !== simplify(name)) names.push(chosen);
+      const row = this.page.controls().filter(({ ref }) => !before.has(ref));
+      await fillRow(`The rest of ${id}`, row);
+    }
+    if (hasNewRow) {
+      told.push(
+        `${id}: ${note ? "The note was not taken. " : ""}When they say more about it, or change it, give its full name again, with only that as rest. What rest has no field for goes in its row on the screen, all of it in one fill.`,
+      );
+    }
+    return { told, isAdded, names };
   }
 
-  #dates() {
-    const dates = this.page
-      .controls()
-      .filter((one) => isDateButton(one.element));
-    return dates.map(({ ref }) => ref);
+  /** What is in a list and still counts, as CARE calls it. */
+  #listed(question: Question) {
+    const list = questionBlock(question.text, question.row_path);
+    const entries = listedIn(question);
+    const isThere = (name: string) => !!list && hasEntry(list, name, entries);
+    return [...new Set(entries.map(({ name }) => name))].filter(isThere);
+  }
+
+  /**
+   * A medicine in the list that a name alone could mean as well. Adding another
+   * one next to it, or changing its dose, would be a guess.
+   */
+  #otherOf({ structured_type }: Question, listed: string[], name: string) {
+    const said = wordsOf(name);
+    if (!isMedicine(structured_type) || said.some(isNumber)) return;
+    return listed.find((one) => startsWith(one, said));
+  }
+
+  /** The controls in the row of an entry. */
+  #rowIn(question: Question, name: string) {
+    const list = questionBlock(question.text, question.row_path);
+    const row = list && rowOfEntry(list, name, listedIn(question));
+    return this.page.controls().filter(({ element }) => row?.contains(element));
+  }
+
+  /**
+   * Which entry of a list a field belongs to. Empty when it is in no list, and
+   * null when it is but that can't be told.
+   */
+  #ownerOf(field: Element) {
+    for (const [ref, { question }] of this.#entries) {
+      const { structured_type, text, row_path } = question;
+      if (!structured_type || !isList(structured_type)) continue;
+      const list = questionBlock(text, row_path);
+      if (!list?.contains(field) || field === adderIn(list)) continue;
+      const entries = listedIn(question);
+      const owner = entries.find(({ name }) =>
+        rowOfEntry(list, name, entries)?.contains(field),
+      );
+      return owner ? `${ref} ${owner.name}` : null;
+    }
+    return "";
+  }
+
+  /**
+   * CARE gives the fields of a row that was taken out to the next one, so what
+   * was changed there is only put back while the row is still the same entry's.
+   */
+  #inSameRows(undo: Undo, fields: Element[]): Undo {
+    const owners = fields.map((field) => this.#ownerOf(field));
+    return async (signal) => {
+      await this.#load();
+      const isSame = owners.every(
+        (owner, i) => owner !== null && owner === this.#ownerOf(fields[i]),
+      );
+      return isSame
+        ? undo(signal)
+        : `${undone(["rows"])} The list has changed since, so what is in its rows was left. Tell the clinician.`;
+    };
+  }
+
+  /** Fills fields by their reference, also those of a form. */
+  async fillOnScreen(fields: Field[], signal: AbortSignal) {
+    if (!openForm.get().invoke) return this.gate.fill(fields, signal);
+    await this.#load();
+    return this.gate.fill(fields, signal, (undo, changed) =>
+      this.gate.remember(this.#inSameRows(undo, changed)),
+    );
+  }
+
+  /** `booked` is null when nothing was, and empty when it was cleared. */
+  async #book(
+    entry: Entry,
+    { values, note, with: named }: Answer,
+    signal: AbortSignal,
+  ) {
+    const current = (entry.question.values?.[0] ?? {}) as Booking;
+    const [when, time] = values.map(String).filter(Boolean);
+    if (!when && (note || named)) {
+      if (named || !current.slot_id)
+        return { told: "Give the day with it, or ask for it.", booked: null };
+      const error = await this.#set(entry, [{ ...current, note }]);
+      return { told: error ?? "", booked: error ? null : bookedOf(current) };
+    }
+    try {
+      const found = when
+        ? await book(
+            { when, time, who: named ?? this.#picked(entry.question), note },
+            current,
+            careUser(this.host),
+            signal,
+          )
+        : null;
+      throwIfInterrupted(signal);
+      const error = await this.#set(entry, found ? [found.booking] : []);
+      if (error) return { told: error, booked: null };
+      return {
+        told:
+          found && !found.isAsAsked
+            ? "Nothing was free at the time they asked for, so tell them which one it is now."
+            : "",
+        booked: bookedOf(found?.booking),
+      };
+    } catch (error) {
+      if (error instanceof Problem)
+        return { told: error.message, booked: null };
+      throw error;
+    }
+  }
+
+  /** Whom it is with on the screen, which CARE only stores with a slot. */
+  #picked({ text, row_path, values }: Question) {
+    if (values?.length) return;
+    const shown = questionBlock(text, row_path)?.querySelector(
+      "[role=combobox] .truncate:not(.text-placeholder-foreground)",
+    );
+    const name = shown?.textContent ?? "";
+    const me = careUser(this.host);
+    return me && simplify(name) === simplify(fullNameOf(me)) ? undefined : name;
+  }
+
+  /** Where the rest of what they said goes in a new row, from top to bottom. */
+  #inRow(row: Control[], rest: Answer["rest"] = [], since?: string) {
+    const isCalled = ({ name }: Control, field: string) =>
+      [name, ...inEnglish(this.host.i18n, name)]
+        .map(simplify)
+        .includes(simplify(field));
+    const all = rest.map(({ field, value }) => {
+      const fits = row.filter(
+        (one) =>
+          isCalled(one, field) &&
+          !isDisabled(one.element) &&
+          // Not the box for a note on all of them, which comes with the first.
+          !one.element.matches("[contenteditable]"),
+      );
+      return { what: field, value, at: fits.length === 1 ? fits[0] : null };
+    });
+    if (since) {
+      const at = row.find(({ element }) => isDateButton(element));
+      all.push({ what: "since", value: since, at: at ?? null });
+    }
+    const place = ({ at }: (typeof all)[number]) => row.indexOf(at!);
+    return {
+      fields: all
+        .filter(({ at }) => at)
+        .sort((one, other) => place(one) - place(other))
+        .map(({ at, value }): Field => ({ ref: at!.ref, value })),
+      missing: all
+        .filter(({ at }) => !at)
+        .map(({ what, value }) => `${what} ${value}`),
+    };
   }
 
   async #adderBack(question: Question, signal: AbortSignal) {
@@ -268,28 +667,44 @@ export class Forms {
 
   #answersNow(entries: Map<string, Entry>, entry: Entry) {
     const question = entries.get(this.#refOf(entry))?.question;
-    return question ? String(answersOf(question)) : null;
+    return question ? JSON.stringify(answersOf(question)) : null;
   }
 
   async #restore(
     undo: { entry: Entry; now: string | null }[],
     notes: string[],
+    { inLists, inRows }: Changed,
+    signal: AbortSignal,
   ) {
     const current = await this.#load();
-    const kept = notes.map((text) => `The note on "${text}" stays.`);
+    const kept = [
+      ...inLists.map(stillInList),
+      ...notes.map((text) => `The note on "${text}" stays.`),
+    ];
     for (const { entry, now } of [...undo].reverse()) {
-      if (now === null || this.#answersNow(current, entry) !== now) {
+      const shown = this.#answersNow(current, entry);
+      if (shown === JSON.stringify(answersOf(entry.question))) continue;
+      if (now === null || shown !== now) {
         kept.push(`"${entry.question.text}" has changed since; it was left.`);
         continue;
       }
       const error = await this.#set(entry, answersOf(entry.question));
       if (error) kept.push(`"${entry.question.text}": ${error}`);
     }
+    const rows: string[] = [];
+    for (const { name, undo: undoRow } of [...inRows].reverse())
+      rows.push(
+        `In the row of ${JSON.stringify(name)}: ${await undoRow(signal)}`,
+      );
     await this.#load();
-    return ["Undone.", ...kept].join("\n");
+    return [
+      ...(kept.length || !rows.length ? [undone(kept)] : []),
+      ...kept,
+      ...rows,
+    ].join("\n");
   }
 
-  async #set({ form, question }: Entry, values: Scalar[], note?: string) {
+  async #set({ form, question }: Entry, values: unknown[], note?: string) {
     const result = await this.#invoke("questionnaire.response.set", {
       questionnaire_id: form.questionnaire_id,
       link_id: question.link_id,
@@ -334,15 +749,18 @@ export class Forms {
   #adder({ structured_type, text, row_path }: Question) {
     if (!structured_type || !isList(structured_type)) return;
     const block = questionBlock(text, row_path);
-    const adder = block && adderIn(block);
-    return adder
-      ? this.page.controls().find(({ element }) => element === adder)?.ref
-      : undefined;
+    if (!block) return;
+    const { i18n } = this.host;
+    const adder =
+      structured_type === "service_request"
+        ? buttonIn(block, i18n.t("select_activity_definition"))
+        : adderIn(block);
+    return this.page.controls().find(({ element }) => element === adder)?.ref;
   }
 
   /** What to press and fill for a question that is not a list to add to. */
   #parts({ structured_type, text, row_path }: Question) {
-    if (isList(structured_type)) return [];
+    if (isList(structured_type) || structured_type === "appointment") return [];
     const block = questionBlock(text, row_path);
     return this.page
       .controls()
@@ -405,6 +823,7 @@ export class Forms {
 }
 
 const MAX_OPTIONS = 60;
+const MAX_NAMES = 20;
 
 function describe(
   ref: string,
@@ -417,7 +836,20 @@ function describe(
   const answers = answersOf(question).map((value) => JSON.stringify(value));
   const value = isPlain(question)
     ? answers.join(", ") || "empty"
-    : `${question.values?.length ?? 0} entries${adder ? "" : ", filled on the screen"}`;
+    : isBooking(question)
+      ? bookedOf(question.values?.[0] as Booking) || "empty"
+      : [
+          `${question.values?.length ?? 0} entries${adder ? "" : ", filled on the screen"}`,
+          listedIn(question)
+            .slice(-MAX_NAMES)
+            .map(
+              ({ name, isVoid }) =>
+                `${JSON.stringify(name)}${isVoid ? " (entered in error)" : ""}`,
+            )
+            .join(", "),
+        ]
+          .filter(Boolean)
+          .join(": ");
   const block = ["integer", "decimal"].includes(type)
     ? questionBlock(text, row_path)
     : null;

@@ -8,10 +8,12 @@ const AT_ONCE = 4;
 interface Opening extends Omit<Options, "medispeak"> {
   /** Asked for alongside the microphone, so neither waits for the other. */
   medispeak: Promise<MedispeakSession>;
+  /** This was said, in the session with this number. */
+  onSpoken(pieces: Blob[], sessionId: string): void;
 }
 
 /** Starts to listen. */
-export async function openCall({ medispeak, ...options }: Opening) {
+export async function openCall({ medispeak, onSpoken, ...options }: Opening) {
   const { signal } = options;
   const microphone = await openMicrophone();
   const release = () => microphone.getTracks().forEach((track) => track.stop());
@@ -29,7 +31,10 @@ export async function openCall({ medispeak, ...options }: Opening) {
     onStart: () => conversation.hears(),
     onPause: (recording) => conversation.writeEarly(recording),
     onGoOn: () => conversation.dropEarly(),
-    onEnd: (recordings) => conversation.heard(recordings),
+    onEnd: (pieces) => {
+      onSpoken(pieces, session.id);
+      if (!signal.aborted) conversation.heard(pieces);
+    },
     signal,
   });
   return { conversation, microphone };
@@ -41,26 +46,22 @@ export async function openCall({ medispeak, ...options }: Opening) {
  */
 export async function openRecording({
   recording,
-  onReadable,
   medispeak,
+  onSpoken,
   ...options
-}: Opening & {
-  recording: Blob;
-  /** It is this long, and somebody speaks in it so many times. */
-  onReadable(durationMs: number, segments: number): void;
-}) {
+}: Opening & { recording: Blob }) {
   const [session, { readRecording }] = await Promise.all([
     medispeak,
     import("@/voice/file"),
   ]);
-  const { pieces, durationMs } = await readRecording(recording, options.signal);
-  onReadable(durationMs, pieces.length);
+  const pieces = await readRecording(recording, options.signal);
+  onSpoken(pieces, session.id);
 
   const ready = { ...options, medispeak: session };
   const texts: string[] = [];
   const left = pieces.entries();
   const writeNext = async () => {
-    for (const [i, piece] of left) texts[i] = await write(ready, piece);
+    for (const [i, piece] of left) texts[i] = await write(ready, piece, i);
   };
   await Promise.all(Array.from({ length: AT_ONCE }, writeNext));
   const words = texts.join(" ").trim();

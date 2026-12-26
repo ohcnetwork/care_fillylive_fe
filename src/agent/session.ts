@@ -2,15 +2,17 @@ import { plainStep } from "@/agent/plain";
 import { RECORDED, instructions } from "@/agent/prompt";
 import { settingOf } from "@/agent/setting";
 import { QUIET, pointAt, view } from "@/agent/view";
-import type { Facts } from "@/history/recordings";
+import { TAKEN_OVER, TOLD_TO_STOP } from "@/lib/abort";
 import type { Host } from "@/lib/host";
 import type { Settings } from "@/lib/settings";
+import { isUsable } from "@/page/controls";
 import { isPartOfPage } from "@/page/names";
 import { Page } from "@/page/page";
+import { isStop } from "@/safety/consent";
 import { type Approval, Gate, type Turn } from "@/safety/gate";
 import type { Drawing } from "@/tools/draw";
 import { openForm } from "@/tools/forms";
-import { Tools, attempt, isLast } from "@/tools/tools";
+import { type Outcome, Tools, attempt, isLast, notDone } from "@/tools/tools";
 import { openCall, openRecording } from "@/voice/call";
 import {
   CallFailed,
@@ -29,21 +31,22 @@ const FORM_MS = 300;
 const RETRY_MS = 1_000;
 const MAX_RETRIES = 4;
 
+const MODIFIERS = ["Shift", "Control", "Alt", "Meta", "CapsLock"];
+
 const NOT_DONE =
   "Not done: the clinician started speaking. Listen to them first. Unless they take it back, it still has to be done, and before anything is saved.";
+const NOISE =
+  "That was only noise: the clinician said nothing. Go on with what it stopped, without a word about it.";
 const BUSY = "Not done: the clinician's own Yes is still being carried out.";
 
-/** What to do about history, and what to work from in place of a microphone. */
+/** What Filly works from, and who wants to know what was said. */
 export interface Source {
-  /** The clinician began to talk to Filly. */
-  onListening?(
-    microphone: MediaStream,
-    facts: Facts,
-    signal: AbortSignal,
-  ): void;
+  /** Used in place of a microphone. */
   recording?: Blob;
-  /** There is speech in that recording, which is this long. */
-  onReadable?(durationMs: number, facts: Facts, signal: AbortSignal): void;
+  /** This was said, in the Medispeak session with this number. */
+  onSpoken?(pieces: Blob[], sessionId: string): void;
+  /** Whether Filly got to the end of it. More can still follow. */
+  onEnd?(isDone: boolean): void;
 }
 
 /**
@@ -55,7 +58,6 @@ export interface Source {
 export class Session {
   readonly #end = new AbortController();
   readonly #page = new Page();
-  readonly #facts: Facts = { sessionId: "", segments: 0, isDone: false };
   readonly #gate: Gate;
   readonly #tools: Tools;
   readonly #settings: Settings;
@@ -65,15 +67,27 @@ export class Session {
 
   /** Stops the action under way, if there is one. */
   #acting: AbortController | null = null;
+  /** It may go on while the clinician speaks. */
+  #goesOn = false;
+  /** Resolves when the action under way is over. */
+  #done = Promise.resolve();
   #hearing = false;
+  /**
+   * What was said since the action under way began, except noises. undefined
+   * while it is not known yet what it was.
+   */
+  readonly #said = new Map<Turn["words"], string | null | undefined>();
   #responding = false;
   #needsReply = false;
+  /** What sounded like speech stopped an action. */
+  #isStopped = false;
   #lastTurn: Turn | null = null;
   #idle = 0;
   #form = 0;
   #retry = 0;
   #failures = 0;
-  #foreseen = 0;
+  /** Counts the calls that the model did not ask for. */
+  #ownCalls = 0;
   /** What is said in the recording, if that is what Filly works from. */
   #recorded?: string;
 
@@ -116,16 +130,16 @@ export class Session {
       this.#gate,
       host,
       board,
-      () => this.end(),
+      () => this.end(null, true),
       !!source.recording,
     );
   }
 
   async start(facilityId: string) {
     const { signal } = this.#end;
-    const { recording, onReadable = () => {}, onListening } = this.source;
+    const { recording, onSpoken = () => {} } = this.source;
     view.set({ ...QUIET, phase: "connecting", recorded: !!recording });
-    addEventListener("pagehide", () => this.end(), { signal });
+    addEventListener("pagehide", () => this.end(null, false), { signal });
     for (const type of ["pointerdown", "keydown", "click"])
       addEventListener(type, this.#onTakeOver, { signal, capture: true });
 
@@ -136,10 +150,6 @@ export class Session {
     );
     let words = "";
     try {
-      medispeak.then(
-        ({ id }) => (this.#facts.sessionId = id),
-        () => {},
-      );
       const opening = {
         medispeak,
         brief: {
@@ -150,23 +160,20 @@ export class Session {
           tools: this.#tools.definitions(),
           languages: this.#settings.languages,
         },
+        whenDone: () => this.#done,
+        goesOn: (tool: string) => this.#tools.goesOn(tool),
         foresee: (words: string) => this.#foresee(words),
         onSpeechStart: (words: Turn["words"]) => this.#onSpeech(words),
         onSpeechEnd: () => this.#onSpeechEnd(),
+        onNoise: () => this.#onNoise(),
         onAsk: () => this.#onAsk(),
         onReply: (reply: Reply) => void this.#onReply(reply),
         onLost: (ending: Ending) => this.end(ending),
+        onSpoken,
         signal,
       };
       if (recording) {
-        const opened = await openRecording({
-          ...opening,
-          recording,
-          onReadable: (durationMs, segments) => {
-            this.#facts.segments = segments;
-            onReadable(durationMs, this.#facts, signal);
-          },
-        });
+        const opened = await openRecording({ ...opening, recording });
         this.#conversation = opened.conversation;
         words = opened.words;
       } else {
@@ -178,7 +185,6 @@ export class Session {
       return this.end(error instanceof CallFailed ? error.ending : "failed");
     }
     if (signal.aborted) return;
-    if (this.#microphone) onListening?.(this.#microphone, this.#facts, signal);
     this.#tell(`The screen now:\n${this.#page.look()}`);
     view.set({ phase: "live" });
     if (words) await this.#passOn(words);
@@ -205,16 +211,20 @@ export class Session {
   /** The recording is dealt with. What Filly wrote about it can still be read. */
   #leave() {
     const { caption, drawings } = view.get();
-    this.#facts.isDone = true;
-    this.end();
+    this.end(null, true);
     view.set({ caption, drawings });
   }
 
-  end(ending: Ending | null = null) {
+  end(
+    ending: Ending | null = null,
+    // A call is over once Filly has dealt with the last thing they said, and a
+    // recording once it is used.
+    isDone = !this.source.recording &&
+      (!ending || ending === "idle") &&
+      view.get().activity === "listening",
+  ) {
     if (this.#end.signal.aborted) return;
-    // A call is over when they stop talking, a recording once it is used.
-    const isOver = !ending || ending === "idle";
-    if (!this.source.recording) this.#facts.isDone = isOver;
+    this.source.onEnd?.(isDone);
     this.#acting?.abort();
     this.#gate.dismiss();
     this.#end.abort();
@@ -232,11 +242,21 @@ export class Session {
 
   /** The clinician pressed Yes on this card. */
   async approve(approval: Approval) {
-    this.#conversation?.cancel();
-    const outcome = await this.#act((signal) =>
-      attempt(() => this.#gate.approve(approval, signal)),
+    const call = this.#callOf("confirm");
+    const summary = this.#tools.summarise(call.name, call.arguments);
+    // First of all, or the reply it cuts short would look like the last one.
+    this.#needsReply = true;
+    const outcome = await this.#act((signal) => {
+      this.#conversation?.cancel();
+      return attempt(() => this.#gate.approve(approval, signal));
+    });
+    this.#conversation?.note(
+      call,
+      `The clinician pressed Yes on the screen.\n${outcome.output}`,
+      `The clinician pressed Yes. ${summary(outcome)}`,
     );
-    this.#tell(`The clinician pressed Yes on the screen.\n${outcome}`, true);
+    this.#needsReply = true;
+    this.#replyIfNeeded();
   }
 
   /** The clinician reached for the mouse, so nothing goes ahead by itself. */
@@ -248,7 +268,11 @@ export class Session {
   decline() {
     if (this.#responding) this.#conversation?.cancel();
     this.#gate.dismiss();
-    this.#tell("The clinician pressed No on the screen. Leave it.");
+    this.#conversation?.note(
+      this.#callOf("decline"),
+      "The clinician pressed No on the screen. Leave it.",
+      "The clinician pressed No.",
+    );
   }
 
   #onSpeechEnd() {
@@ -257,21 +281,49 @@ export class Session {
     this.#stillHere();
   }
 
+  /** A cough or a door is no reason to leave something half done. */
+  #onNoise() {
+    if (this.#isStopped) this.#tell(NOISE);
+    this.#isStopped = false;
+  }
+
   /** The clinician started talking: stop, and catch the model up. */
   #onSpeech(words: Turn["words"]) {
     this.#hearing = true;
-    this.#facts.segments++;
-    this.#acting?.abort();
+    const goesOn = this.#goesOn ? this.#acting : null;
+    if (!goesOn) {
+      // A second noise can come before it is known that the first was one.
+      this.#isStopped ||= !!this.#acting;
+      this.#acting?.abort();
+    }
     this.#stillHere();
 
     this.#lastTurn = { startedAt: performance.now(), words };
+    this.#said.set(words, undefined);
     view.set({ activity: "hearing", heard: "", caption: "" });
-    void words.then((heard) => heard !== null && view.set({ heard }));
+    void words.then((heard) => {
+      if (heard !== null) view.set({ heard });
+      if (heard === "") this.#said.delete(words);
+      else {
+        this.#isStopped = false;
+        if (this.#said.has(words)) this.#said.set(words, heard);
+        // What could not be written out may have been a stop.
+        if (heard === null || isStop(heard)) this.#stopFilling();
+      }
+    });
+    // What changes now is part of what Filly is doing, and told with that.
+    if (goesOn) return;
 
     // They may have moved on by hand. Said now, it reaches the model before
     // the words they are still speaking, and saves it a look.
     const changes = this.#page.changes();
     if (changes) this.#tell(`Changed on the screen since:\n${changes}`);
+  }
+
+  /** Also what was about to be filled in while they were speaking. */
+  #stopFilling() {
+    if (this.#goesOn) this.#acting?.abort(TOLD_TO_STOP);
+    if (this.#responding) this.#conversation?.cancel();
   }
 
   /** A plain request needs no model, unless something else is still open. */
@@ -284,11 +336,14 @@ export class Session {
       this.host.i18n,
     );
     if (!step) return null;
-    const [name, args = {}] = step;
+    return this.#callOf(...step);
+  }
+
+  #callOf(name: string, args: object = {}): FunctionCall {
     return {
       type: "function_call",
       name,
-      call_id: `plain_${++this.#foreseen}`,
+      call_id: `own_${++this.#ownCalls}`,
       arguments: JSON.stringify(args),
     };
   }
@@ -332,26 +387,42 @@ export class Session {
   }
 
   async #carryOut(calls: FunctionCall[]) {
-    const answer = (call: FunctionCall, output: string) => {
-      this.#conversation?.answer(call, output);
-      if (!isLast(call.name, output)) this.#needsReply = true;
+    const carryOut = async (
+      call: FunctionCall,
+      run: () => Outcome | Promise<Outcome>,
+    ) => {
+      const { name, arguments: args } = call;
+      const summary = this.#tools.summarise(name, args);
+      const outcome = await run();
+      this.#conversation?.answer(call, outcome.output, summary(outcome));
+      if (!isLast(name, outcome.output)) this.#needsReply = true;
     };
     // One pair of hands: never two actions on the screen at once.
-    if (this.#acting) return calls.forEach((call) => answer(call, BUSY));
+    if (this.#acting) {
+      for (const call of calls) await carryOut(call, () => notDone(BUSY));
+      return;
+    }
 
     await this.#act(async (signal) => {
       for (const call of calls) {
-        const stopped = signal.aborted || this.#hearing;
+        this.#goesOn = this.#tools.goesOn(call.name);
+        // It was decided on before they said this, and they may have changed it.
+        const isOld = this.#hearing || this.#said.size > 0;
+        const stopped = signal.aborted || (isOld && !this.#goesOn);
+        // If all of it turns out to be noise, this still has to be done.
+        if (stopped && !signal.aborted)
+          this.#isStopped = [...this.#said.values()].every(
+            (words) => words === undefined,
+          );
         const context = {
           signal,
           turn: this.#heardTurn(),
           recorded: this.#recorded,
         };
-        answer(
-          call,
+        await carryOut(call, () =>
           stopped
-            ? NOT_DONE
-            : await this.#tools.run(call.name, call.arguments, context),
+            ? notDone(NOT_DONE)
+            : this.#tools.run(call.name, call.arguments, context),
         );
       }
     });
@@ -360,14 +431,20 @@ export class Session {
   /** Runs one thing on the screen, stoppable by the clinician at any step. */
   async #act<T>(step: (signal: AbortSignal) => Promise<T>) {
     const acting = new AbortController();
+    let finish = () => {};
     this.#acting?.abort();
     this.#acting = acting;
+    this.#done = new Promise((resolve) => (finish = resolve));
+    this.#said.clear();
     view.set({ activity: "acting" });
     try {
       return await step(acting.signal);
     } finally {
       if (this.#acting === acting) this.#acting = null;
-      if (view.get().activity === "acting") view.set({ activity: "thinking" });
+      this.#goesOn = false;
+      finish();
+      if (view.get().activity === "acting")
+        view.set({ activity: this.#hearing ? "hearing" : "thinking" });
     }
   }
 
@@ -411,10 +488,15 @@ export class Session {
     // Filly's own clicks and keys are not the clinician's.
     if (!event.isTrusted || !(event.target instanceof Element)) return;
     if (!isPartOfPage(event.target)) return;
-    this.#acting?.abort();
+    // Held down for something else, like taking a picture of the screen.
+    if (event instanceof KeyboardEvent && MODIFIERS.includes(event.key)) return;
+    this.#acting?.abort(TAKEN_OVER);
     this.#gate.handOver();
-    // A finger that only scrolls to check something leaves the question open.
-    if (event.type !== "pointerdown") this.#gate.dismiss();
+    // A finger that only scrolls to check something leaves the question open,
+    // and so does a click on nothing.
+    const { type, target } = event;
+    if (type === "keydown" || (type === "click" && isUsable(target)))
+      this.#gate.dismiss();
     view.set({ target: null });
   };
 

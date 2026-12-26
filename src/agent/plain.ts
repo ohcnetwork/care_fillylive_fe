@@ -21,7 +21,7 @@ const bare = (text: string) =>
 const requestIn = (said: string) =>
   bare(said)
     .replace(
-      /^(?:(?:(?:hey |hi )?filly|okay|ok|now|please|can you|could you) )+/,
+      /^(?:(?:(?:hey |hi )?filly|okay|ok|yes|yeah|yep|now|please|can you|could you) )+/,
       "",
     )
     .replace(/(?: please| now| for me)+$/, "");

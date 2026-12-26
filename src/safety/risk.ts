@@ -46,6 +46,9 @@ const EVERYDAY =
 
 const PAYS = words("pay|(?:make|record|add) payment");
 
+/** It only opens or closes the part of the page below it. */
+const FOLDS = "[aria-expanded]:not([aria-haspopup])";
+
 /** What CARE itself warns about: red buttons, and going ahead in a warning. */
 const WARNED =
   "[data-variant^=destructive], [role=alertdialog] button:not([data-slot=alert-dialog-cancel])";
@@ -112,6 +115,7 @@ export function riskOf(
   if (labels.length && labels.every((label) => LOOKS.test(label)))
     return "free";
   if (any(YOURS, labels)) return "yours";
+  if (element.matches(FOLDS) && !submits(element)) return "free";
 
   const dialog = element.closest(DIALOG);
   const finishes = dialog !== null || element.closest("form") !== null;

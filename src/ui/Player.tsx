@@ -9,10 +9,7 @@ export function clock(ms: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-/**
- * Plays a recording. The browser's own controls do not know how long one is,
- * because that is not written in what a microphone recorder makes.
- */
+/** Plays a recording, with controls that look like the rest of the menu. */
 export function Player({
   recording: { id, durationMs },
 }: {

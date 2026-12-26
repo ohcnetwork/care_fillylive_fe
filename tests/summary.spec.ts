@@ -43,6 +43,7 @@ test("stops as soon as the clinician speaks", async ({
   expect(await model.answerTo(press)).toContain(
     "Not done: the clinician started speaking",
   );
+  expect(await model.summary()).toBe("Not done: Add Symptom.");
   // Where the link leads.
   await expect(page).not.toHaveURL(/questionnaire/);
 });
