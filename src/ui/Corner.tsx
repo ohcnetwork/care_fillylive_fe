@@ -254,7 +254,7 @@ export function Corner({
 const READ_MS = 6_000;
 
 /** What Filly says, in a bubble that goes away by itself. */
-export function Words({ view: { caption } }: { view: View }) {
+export function Words({ view: { caption, isProblem } }: { view: View }) {
   const [read, setRead] = useState("");
 
   useEffect(() => {
@@ -266,7 +266,7 @@ export function Words({ view: { caption } }: { view: View }) {
 
   if (!caption || caption === read) return null;
   return (
-    <Bubble>
+    <Bubble isProblem={isProblem}>
       <p className="line-clamp-6">
         <Lit text={caption} className="font-semibold" />
       </p>

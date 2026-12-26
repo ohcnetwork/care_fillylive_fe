@@ -20,7 +20,9 @@ export async function openCall({ medispeak, onSpoken, ...options }: Opening) {
   if (signal.aborted) release();
   signal.throwIfAborted();
   signal.addEventListener("abort", release);
-  microphone.getAudioTracks()[0].onended = () => options.onLost("failed");
+  // Unplugged, out of reach, or taken by the computer.
+  microphone.getAudioTracks()[0].onended = () =>
+    options.onLost("microphone_lost");
 
   const [session, { listenForSpeech }] = await Promise.all([
     medispeak,

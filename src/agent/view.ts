@@ -23,6 +23,8 @@ export interface View {
   recorded: boolean;
   /** What Filly last had to say. */
   caption: string;
+  /** Whether that is about something that went wrong. */
+  isProblem: boolean;
   /** The clinician's latest words, as they were understood. */
   heard: string;
   approval: Approval | null;
@@ -38,6 +40,7 @@ export const QUIET: View = {
   muted: false,
   recorded: false,
   caption: "",
+  isProblem: false,
   heard: "",
   approval: null,
   target: null,

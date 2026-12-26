@@ -199,12 +199,15 @@ export function FillyLive({ __meta }: { __meta?: PluginMeta }) {
         {ending && (
           <Bubble
             role="alert"
-            className="pointer-events-auto flex items-center gap-2"
+            // Those two are how a call may end.
+            isProblem={ending !== "idle" && ending !== "time_limit"}
+            className="pointer-events-auto flex items-start gap-1"
           >
             <p className="flex-1">{t(`fillylive__ended_${ending}`)}</p>
             <Button
               look="ghost"
-              className="-mr-2"
+              size="small"
+              className="-mt-1 -mr-2.5 size-7 rounded-full! px-0! opacity-60 hover:opacity-100 pointer-coarse:size-10"
               aria-label={t("fillylive__dismiss")}
               onClick={() => view.set({ ending: null })}
             >

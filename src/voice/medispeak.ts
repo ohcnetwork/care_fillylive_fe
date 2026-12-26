@@ -5,6 +5,8 @@ import type { Brief } from "@/voice/responses";
 /** Why a call could not start or had to end, as the UI explains it. */
 export type Ending =
   | "microphone"
+  | "microphone_lost"
+  | "not_listening"
   | "not_allowed"
   | "not_set_up"
   | "limit"

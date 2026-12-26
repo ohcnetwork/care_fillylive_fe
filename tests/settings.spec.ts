@@ -159,6 +159,22 @@ test("says so when a change could not be saved, and undoes it", async ({
   await expect(shortcut).toBeChecked();
 });
 
+test("says nothing when they log out", async ({ page, facilityId }) => {
+  await openLocations(page, facilityId);
+  // The other tests go on with the same sign-in.
+  await page.route("**/auth/logout/", (route) => route.fulfill({ json: {} }));
+  await page.getByText(STAFF.username, { exact: true }).click();
+  const refused = page.waitForResponse(
+    (response) =>
+      response.url().includes("/users/getcurrentuser/") && !response.ok(),
+  );
+  await page.getByRole("menuitem", { name: "Log Out" }).click();
+  await refused;
+  await expect(page.getByRole("textbox", { name: "Password" })).toBeVisible();
+  // Not "hidden" in the end, because such a message goes away by itself.
+  expect(await page.getByText(/could not be read/).count()).toBe(0);
+});
+
 test("Filly cannot see its own settings", async ({
   page,
   model,

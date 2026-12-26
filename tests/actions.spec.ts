@@ -183,9 +183,17 @@ test("does not press what changed while it was on its way", async ({
 }) => {
   const add = page.getByRole("button", { name: "Add Location" });
   const button = await model.control(/button "Add Location"/);
+  // As soon as the mouse is there to be seen, which is long before it arrives.
+  await add.evaluate((button) => {
+    const change = () => {
+      const mouse = document.querySelector("[data-fillylive=mouse]")!;
+      if (getComputedStyle(mouse).visibility !== "visible")
+        return requestAnimationFrame(change);
+      button.ariaLabel = "Delete Location";
+    };
+    change();
+  });
   const id = await model.asks("press", button);
-  await add.evaluate((button) => (button.ariaLabel = "Delete Location"));
-
   expect(await model.answerTo(id)).toContain("is not on the screen any more");
   await expect(page.getByRole("dialog")).toBeHidden();
 });

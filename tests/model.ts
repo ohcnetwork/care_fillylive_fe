@@ -152,6 +152,8 @@ export class Model {
     const quiet = Date.now() - this.#lastTalk;
     if (quiet < PAUSE_MS) await this.page.waitForTimeout(PAUSE_MS - quiet);
     const sent = this.#sent;
+    // Slower than they are, so the next answer is to a step that knows of this.
+    if (words !== "") this.#waiting = [];
     await this.talk(ms);
     if (words === "") return;
     await expect

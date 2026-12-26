@@ -25,7 +25,11 @@ interface User {
 
 async function readUser({ signal }: { signal: AbortSignal }): Promise<User> {
   const response = await callCare("/api/v1/users/getcurrentuser/", { signal });
-  if (!response.ok) throw new Error("Filly's settings could not be read");
+  // CARE asks once more while it signs someone out. That is no problem to show.
+  if (!response.ok)
+    throw Object.assign(new Error("Filly's settings could not be read"), {
+      silent: [401, 403].includes(response.status),
+    });
   const { id, username, preferences } = (await response.json()) as {
     id: string;
     username: string;

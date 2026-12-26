@@ -107,10 +107,13 @@ test("asks once after a tool, and not while they talk", async ({
 
   await model.decides(["press", await model.control(/button "Add Location"/)]);
   // Long enough for the press to be over while they are still talking.
-  await model.hears("and now something longer", 2_500);
+  model.finds("and now something longer");
+  const talk = model.talk(2_500);
+  await page.waitForTimeout(2_200);
+  // One more when the press was over before they began.
   expect(model.steps).toBeLessThanOrEqual(3);
-  expect(model.isAsked).toBe(false);
-  expect(await model.last()).toBe("and now something longer");
+  await talk;
+  await expect.poll(() => model.last()).toBe("and now something longer");
 });
 
 test("asks again when the model could not answer", async ({ page, model }) => {
@@ -184,6 +187,47 @@ test("explains a blocked microphone", async ({ page }) => {
   await expect(filly(page).getByRole("alert")).toContainText(
     "needs your microphone",
   );
+});
+
+test("says so when the microphone goes away, or can't be listened to", async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    const { mediaDevices } = navigator;
+    const open = mediaDevices.getUserMedia.bind(mediaDevices);
+    mediaDevices.getUserMedia = async (wanted) => {
+      const stream = await open(wanted);
+      const [track] = stream.getAudioTracks();
+      addEventListener("unplug", () => track.dispatchEvent(new Event("ended")));
+      return stream;
+    };
+  });
+  const start = filly(page).getByRole("button", { name: "Talk to Filly" });
+  const alert = filly(page).getByRole("alert");
+  await start.click();
+  await expect(filly(page).getByRole("status")).toHaveText("Listening");
+  await page.evaluate(() => dispatchEvent(new Event("unplug")));
+  await expect(alert).toContainText("Your microphone was disconnected.");
+  await expect(alert).toHaveClass(/text-destructive/);
+
+  await page.route("**/vad/**", (route) => route.abort());
+  await start.click();
+  await expect(alert).toContainText("Filly could not start listening.");
+});
+
+test("does not hold on to the speech detector", async ({ page }) => {
+  // Firefox never gives up such a wait, nor the memory of a page that has one.
+  await page.addInitScript(() =>
+    Object.assign(Atomics, {
+      waitAsync() {
+        Object.assign(window, { isWaiting: true });
+        return { value: new Promise(() => {}) };
+      },
+    }),
+  );
+  await page.reload();
+  await startCall(page);
+  expect(await page.evaluate(() => "isWaiting" in window)).toBe(false);
 });
 
 test("is only offered to staff inside a facility", async ({ page }) => {

@@ -182,7 +182,11 @@ export class Session {
         this.#microphone = opened.microphone;
       }
     } catch (error) {
-      return this.end(error instanceof CallFailed ? error.ending : "failed");
+      if (error instanceof CallFailed) return this.end(error.ending);
+      if (signal.aborted) return;
+      // Nothing about the patient is in it, and the message can't say why.
+      reportError(error);
+      return this.end(recording ? "failed" : "not_listening");
     }
     if (signal.aborted) return;
     this.#tell(`The screen now:\n${this.#page.look()}`);
@@ -357,7 +361,7 @@ export class Session {
   async #onReply({ status, calls, text }: Reply) {
     this.#responding = false;
     this.#stillHere();
-    if (text) view.set({ caption: text });
+    if (text) view.set({ caption: text, isProblem: false });
     if (calls.length) await this.#carryOut(calls);
     if (status === "failed") return this.#askAgain();
     this.#failures = 0;
@@ -375,7 +379,7 @@ export class Session {
       if (this.source.recording) return this.end("failed");
       this.#failures = 0;
       const caption = this.host.i18n.t("fillylive__no_answer");
-      return view.set({ activity: "listening", caption });
+      return view.set({ activity: "listening", caption, isProblem: true });
     }
     this.#retry = window.setTimeout(
       () => {

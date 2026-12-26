@@ -74,6 +74,8 @@ for (const [kind, answers] of [
   ],
 ] as const)
   test(`does not take ${kind} for a yes`, async ({ page, model }) => {
+    // Each answer is spoken out, and there are many.
+    test.slow();
     const saves = await catchSaves(page);
     await startCall(page, model);
     await reachSave(model);
@@ -252,6 +254,8 @@ test.describe("after being asked to save", () => {
   });
 
   test("counts down only for everyday steps", async ({ page, model }) => {
+    // One question after the other, for five buttons.
+    test.slow();
     const saves = await catchSaves(page);
     await startCall(page, model);
     await addToPage(page, "<button>Rebalance</button>", "click");
