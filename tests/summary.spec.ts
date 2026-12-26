@@ -9,7 +9,7 @@ test("reads every tab of an encounter and goes back", async ({
   // It opens fifteen tabs, one after another.
   test.slow();
   const overview = await openOverview(page, facilityId, read);
-  await startCall(page);
+  await startCall(page, model);
 
   const text = await model.calls("read_tabs");
   const parts = text.split("\n\n");
@@ -26,9 +26,30 @@ test("reads every tab of an encounter and goes back", async ({
   await expect(overview).toHaveAttribute("aria-selected", "true");
 });
 
+test("stops as soon as the clinician speaks", async ({
+  page,
+  model,
+  read,
+  facilityId,
+}) => {
+  await openOverview(page, facilityId, read);
+  await startCall(page, model);
+  await model.calls("look", { find: "Add Symptom" });
+  const add = await model.control(/link "Add Symptom"/);
+  const [reading, press] = await model.decides(["read_tabs"], ["press", add]);
+  await model.hears("Wait, that is enough.");
+
+  expect(await model.answerTo(reading)).toContain("the clinician took over");
+  expect(await model.answerTo(press)).toContain(
+    "Not done: the clinician started speaking",
+  );
+  // Where the link leads.
+  await expect(page).not.toHaveURL(/questionnaire/);
+});
+
 test("says so where there are no tabs", async ({ page, model, facilityId }) => {
   await openLocations(page, facilityId);
-  await startCall(page);
+  await startCall(page, model);
   expect(await model.calls("read_tabs")).toBe(
     "This page has no tabs. Use read.",
   );
@@ -41,7 +62,7 @@ test("finds a button by its label and by the words on it", async ({
   read,
 }) => {
   await openOverview(page, facilityId, read);
-  await startCall(page);
+  await startCall(page, model);
 
   for (const find of ["Symptoms", "Add Symptom"])
     expect(await model.calls("look", { find })).toMatch(/"Add Symptom"/);

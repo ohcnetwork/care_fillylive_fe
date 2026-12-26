@@ -1,7 +1,14 @@
 import type { Page } from "@playwright/test";
 
-import { expect, filly, openForm, openLocations, startCall } from "./care";
-import { audioFile, lastOf, test } from "./planner";
+import {
+  expect,
+  filly,
+  openForm,
+  openLocations,
+  startCall,
+  test,
+} from "./care";
+import { audioFile } from "./voice";
 
 const menu = (page: Page) =>
   filly(page).getByRole("dialog", { name: "Filly's menu" });
@@ -63,7 +70,7 @@ test.describe("the menu", () => {
     await expect(menu(page)).toBeHidden();
   });
 
-  test("sets the language that a live call expects", async ({
+  test("sets the language that is expected", async ({
     page,
     model,
     facilityId,
@@ -75,11 +82,10 @@ test.describe("the menu", () => {
     await menu(page).getByLabel("Hindi").check();
     await page.keyboard.press("Escape");
     // At once, also when CARE has not saved it yet.
-    await startCall(page);
-    expect(model.offer).toMatchObject({ languages: ["hi"] });
-    expect(model.offer!.instructions).toContain(
-      "Expect Hindi, often mixed with English.",
-    );
+    await startCall(page, model);
+    expect(model.languages()).toEqual(["hi"]);
+    const { instructions } = await model.asked();
+    expect(instructions).toContain("Expect Hindi, often mixed with English.");
     await stop(page);
 
     await page.reload();
@@ -87,8 +93,8 @@ test.describe("the menu", () => {
     await expect(menu(page).getByLabel("Hindi")).toBeChecked();
     await menu(page).getByLabel("Detect it").check();
     await page.keyboard.press("Escape");
-    await startCall(page);
-    expect(model.offer).toMatchObject({ languages: ["en", "hi", "ml", "ta"] });
+    await startCall(page, model);
+    expect(model.languages()).toEqual(["en", "hi", "ml", "ta"]);
   });
 
   for (const { set, shown } of [
@@ -122,41 +128,21 @@ test.describe("the menu", () => {
       expect(box.y + box.height).toBeLessThanOrEqual(768);
     });
   });
-
-  test.describe("in plan mode", () => {
-    test.use({ choices: { mode: "plan", language: "ta" } });
-    test("sets the language that speech is written out from", async ({
-      page,
-      planner,
-      facilityId,
-    }) => {
-      await openLocations(page, facilityId);
-      await startCall(page);
-      await planner.hears("Open departments");
-      await planner.calls(["stay_silent"]);
-      const languages = planner.utterances[0].matchAll(
-        /name="languages\[\]"\s+(\w+)/g,
-      );
-      expect([...languages].map(([, code]) => code)).toEqual(["ta"]);
-    });
-  });
 });
 
 test.describe("an uploaded recording", () => {
   test("fills in the form that is open", async ({
     page,
-    planner,
     model,
     read,
     facilityId,
   }) => {
     await openForm(page, read, facilityId, "nurses-homecare-form");
-    planner.finds("Pulse is eighty four. Yes, save it.");
+    model.finds("Pulse is eighty four. Yes, save it.");
     await upload(page, 2_000);
     await expect(filly(page).getByRole("status")).toBeVisible();
 
-    const step = await planner.asked();
-    expect(model.offer).toBeNull();
+    const step = await model.asked();
     const told = step.items.map(({ content }) => content?.[0].text ?? "");
     expect(told.at(-1)).toBe("Pulse is eighty four. Yes, save it.");
     expect(step.items.at(-1)!.role).toBe("user");
@@ -170,28 +156,22 @@ test.describe("an uploaded recording", () => {
     // An answer needs words in the recording that it comes from.
     const pulse = /(q\d+) "Pulse"/.exec(told.join("\n"))![1];
     const oxygen = /(q\d+) "SpO2"/.exec(told.join("\n"))![1];
-    await planner.calls([
-      "fill_form",
-      {
-        answers: [
-          { id: pulse, values: [84], said: "pulse is eighty-four" },
-          { id: oxygen, values: [97], said: "oxygen is fine" },
-        ],
-      },
-    ]);
-    expect(lastOf(await planner.asked())).toContain(
-      `${oxygen} was left as it is`,
-    );
+    const result = await model.calls("fill_form", {
+      answers: [
+        { id: pulse, values: [84], said: "pulse is eighty-four" },
+        { id: oxygen, values: [97], said: "oxygen is fine" },
+      ],
+    });
+    expect(result).toContain(`${oxygen} was left as it is`);
     await expect(page.getByLabel("Pulse")).toHaveValue("84");
     await expect(page.getByLabel("SpO2")).toHaveValue("");
 
     // What is said in a recording is no yes to anything.
-    const save = await planner.control(/button "(Save|Submit)/);
-    await planner.calls(["press", save]);
-    await planner.calls(["confirm"]);
-    expect(lastOf(await planner.asked())).toMatch(/press/i);
+    const save = await model.control(/button "(Save|Submit)/);
+    await model.calls("press", save);
+    expect(await model.calls("confirm")).toMatch(/press/i);
 
-    await planner.writes("The weight was not clear.");
+    await model.writes("The weight was not clear.");
     await expect(
       filly(page).getByRole("button", { name: "Talk to Filly" }),
     ).toBeVisible();
@@ -203,18 +183,18 @@ test.describe("an uploaded recording", () => {
 
   test("is sent in few pieces, without its silence", async ({
     page,
-    planner,
+    model,
     facilityId,
   }) => {
     await openLocations(page, facilityId);
-    planner.finds("One.", "Two.");
+    model.finds("One.", "Two.");
     await upload(page, 40_000);
-    const words = lastOf(await planner.asked());
-    expect(planner.utterances).toHaveLength(2);
+    const words = await model.last();
+    expect(model.utterances).toHaveLength(2);
     // Both are sent at once, and either can arrive first. The first is longer.
-    const [one, two] = planner.utterances.map(({ length }) => length);
+    const [one, two] = model.utterances.map(({ length }) => length);
     expect(words).toBe(one > two ? "One. Two." : "Two. One.");
-    await planner.calls(["stay_silent"]);
+    await model.decides(["stay_silent"]);
     await expect(
       filly(page).getByRole("button", { name: "Talk to Filly" }),
     ).toBeVisible();
@@ -222,7 +202,7 @@ test.describe("an uploaded recording", () => {
 
   test("that is no use says why, and is not kept", async ({
     page,
-    planner,
+    model,
     facilityId,
   }) => {
     await openLocations(page, facilityId);
@@ -241,18 +221,16 @@ test.describe("an uploaded recording", () => {
     await expect(filly(page).getByRole("alert")).toHaveText(
       /could not open that file/,
     );
-    expect(planner.utterances).toHaveLength(0);
+    expect(model.utterances).toHaveLength(0);
     await openHistory(page);
     await expect(recordings(page)).toHaveCount(0);
   });
 });
 
 test.describe("the recording history", () => {
-  test.use({ choices: { mode: "plan" } });
-
   test("plays a call, uses it again and deletes it", async ({
     page,
-    planner,
+    model,
     facilityId,
   }) => {
     await openLocations(page, facilityId);
@@ -261,8 +239,8 @@ test.describe("the recording history", () => {
     await page.waitForTimeout(500);
     await stop(page);
     await startCall(page);
-    await planner.hears("Pulse 84", 2_000);
-    await planner.calls(["stay_silent"]);
+    await model.hears("Pulse 84", 2_000);
+    await model.decides(["stay_silent"]);
     await stop(page);
     // Long enough for the browser to write it down.
     await page.waitForTimeout(500);
@@ -275,7 +253,6 @@ test.describe("the recording history", () => {
     for (const [name, value] of [
       ["Segments", "1"],
       ["Source", "Call"],
-      ["Mode", "Plan"],
       ["Session ID", "care1"],
     ])
       await expect(detail(page, name)).toHaveText(value);
@@ -287,7 +264,7 @@ test.describe("the recording history", () => {
       .toBeGreaterThan(500);
     await menu(page).getByRole("button", { name: "Pause" }).click();
 
-    planner.finds("Pulse 84");
+    model.finds("Pulse 84");
     const again = menu(page).getByRole("button", { name: "Process again" });
     const [{ width, height }, whole] = [
       (await again.boundingBox())!,
@@ -297,8 +274,8 @@ test.describe("the recording history", () => {
     expect(height).toBeLessThan(40);
     expect(width).toBeLessThan(whole.width);
     await again.click();
-    expect(lastOf(await planner.asked())).toBe("Pulse 84");
-    await planner.calls(["stay_silent"]);
+    expect(await model.last()).toBe("Pulse 84");
+    await model.decides(["stay_silent"]);
 
     // Using it again does not keep it twice.
     await openHistory(page);
@@ -316,16 +293,16 @@ test.describe("the recording history", () => {
 
   test("says which call was cut off, and clears them all", async ({
     page,
-    planner,
+    model,
     facilityId,
   }) => {
     await openLocations(page, facilityId);
-    planner.finds("Pulse 84");
+    model.finds("Pulse 84");
     await upload(page, 1_500);
-    await planner.calls(["stay_silent"]);
+    await model.decides(["stay_silent"]);
     await startCall(page);
-    await planner.hears("Pulse 84");
-    await planner.asked();
+    await model.hears("Pulse 84");
+    await model.asked();
     // A part is written every five seconds.
     await page.waitForTimeout(5_500);
 
@@ -343,14 +320,14 @@ test.describe("the recording history", () => {
 
   test("asks before it uses one for another patient", async ({
     page,
-    planner,
+    model,
     read,
     facilityId,
   }) => {
     await openForm(page, read, facilityId, "nurses-homecare-form");
-    planner.finds("Pulse 84");
+    model.finds("Pulse 84");
     await upload(page, 1_500);
-    await planner.calls(["stay_silent"]);
+    await model.decides(["stay_silent"]);
 
     const patient = page.url().match(/patient\/([^/]+)/)![1];
     const { results } = await read(
@@ -367,19 +344,19 @@ test.describe("the recording history", () => {
     await expect(menu(page).getByRole("alert")).toContainText(
       "Another patient was open",
     );
-    expect(planner.utterances).toHaveLength(1);
-    planner.finds("Pulse 84");
+    expect(model.utterances).toHaveLength(1);
+    model.finds("Pulse 84");
     await menu(page).getByRole("button", { name: "Use it here" }).click();
-    expect(lastOf(await planner.asked())).toBe("Pulse 84");
+    expect(await model.last()).toBe("Pulse 84");
   });
 
   test.describe("where the site keeps none", () => {
     test.use({ settings: { FILLY_HISTORY: false } });
-    test("is not there", async ({ page, planner, facilityId }) => {
+    test("is not there", async ({ page, model, facilityId }) => {
       await openLocations(page, facilityId);
       await startCall(page);
-      await planner.hears("Pulse 84");
-      await planner.calls(["stay_silent"]);
+      await model.hears("Pulse 84");
+      await model.decides(["stay_silent"]);
       await stop(page);
       await openMenu(page);
       await page.waitForTimeout(300);

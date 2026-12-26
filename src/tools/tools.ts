@@ -5,7 +5,7 @@ import type { Page } from "@/page/page";
 import { scrollerAt } from "@/page/places";
 import { settle } from "@/page/settle";
 import type { Gate, Turn } from "@/safety/gate";
-import { LOOKS, type Writing } from "@/tools/answer";
+import { LOOKS, WRITTEN, type Writing } from "@/tools/answer";
 import { type Board, Drawer, type Mark, SHAPES } from "@/tools/draw";
 import { type Answer, Forms } from "@/tools/forms";
 import { readTabs } from "@/tools/tabs";
@@ -57,10 +57,15 @@ const COLOUR = text(
 /** More at once would hide the page. */
 const MAX_MARKS = 12;
 
-/** The one tool that is never followed by a reply. */
-export const STAY_SILENT = "stay_silent";
-/** Followed by a reply only where it is also spoken. */
-export const ANSWER = "answer";
+const STAY_SILENT = "stay_silent";
+const ANSWER = "answer";
+
+/**
+ * Whether this ends the turn, so the model is not asked what is next. An answer
+ * that could not be written does not: the model has to put it another way.
+ */
+export const isLast = (tool: string, result: string) =>
+  tool === STAY_SILENT || (tool === ANSWER && result.startsWith(WRITTEN));
 
 /** Always answers with text the model can act on, whatever goes wrong. */
 export async function attempt(step: () => string | Promise<string>) {

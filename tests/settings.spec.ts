@@ -36,16 +36,11 @@ test("a call uses what was chosen, also after a reload", async ({
   await saved(page, () =>
     page.getByLabel("Language you speak").selectOption("Malayalam"),
   );
-  await saved(page, () => page.getByLabel("Voice").selectOption("Coral"));
 
   await page.reload();
-  await expect(page.getByLabel("Voice")).toHaveValue("coral");
-  await startCall(page);
-  expect(model.offer).toMatchObject({
-    languages: ["ml"],
-    voice: "coral",
-    output: "audio",
-  });
+  await expect(page.getByLabel("Language you speak")).toHaveValue("ml");
+  await startCall(page, model);
+  expect(model.languages()).toEqual(["ml"]);
   await expect(page.getByText("You are talking to Filly now.")).toBeVisible();
 });
 
@@ -170,10 +165,10 @@ test("Filly cannot see its own settings", async ({
   facilityId,
 }) => {
   await openSettings(page, facilityId);
-  await startCall(page);
-  const seen = `${await model.told()}\n${await model.calls("look")}`;
+  await startCall(page, model);
+  const seen = `${await model.calls("look")}\n${model.told()}`;
   expect(seen).toContain("The screen now");
-  expect(seen).not.toMatch(/Show Filly|press Yes|Say answers out loud/);
+  expect(seen).not.toMatch(/Show Filly|press Yes|Keep my recordings/);
 });
 
 test("uses the microphone that was chosen", async ({ page, facilityId }) => {
@@ -202,20 +197,19 @@ test("uses the microphone that was chosen", async ({ page, facilityId }) => {
   );
 });
 
-test.describe("where answers are only written", () => {
-  test.use({ choices: { speaks: false } });
-  test("asks for text, and shows it", async ({ page, model, facilityId }) => {
+test.describe("what was chosen while Filly could speak", () => {
+  test.use({
+    settings: { FILLY_MODE: "live" },
+    choices: { mode: "live", speaks: true, voice: "coral", size: 150 },
+  });
+  test("does no harm", async ({ page, model, facilityId }) => {
     await openSettings(page, facilityId);
-    await expect(page.getByLabel("Voice")).toBeDisabled();
-    await startCall(page);
-    expect(model.offer).toMatchObject({ output: "text" });
-    expect(model.offer!.instructions).toContain("Nothing you say is spoken");
-
+    await expect(page.getByRole("slider", { name: "Size" })).toHaveValue("150");
+    await startCall(page, model);
     await model.writes("Blood pressure is 120 over 80.");
     await expect(
       filly(page).getByText("Blood pressure is 120 over 80."),
     ).toBeVisible();
-    await expect(filly(page).getByRole("status")).toHaveText("Listening");
   });
 });
 
@@ -227,7 +221,7 @@ for (const { noteSeconds, animation } of [
     test.use({ choices: { noteSeconds } });
     test("they do", async ({ page, model, facilityId }) => {
       await openLocations(page, facilityId);
-      await startCall(page);
+      await startCall(page, model);
       const marks = [
         { shape: "underline", on: "Bio-Chemistry Lab", near: "Type" },
       ];
@@ -281,8 +275,9 @@ test.describe("what a save needs", () => {
       await openSettings(page, facilityId);
       await expect(saving(page).getByRole("radio")).toHaveCount(1);
       await expect(saving(page).getByRole("radio")).toBeChecked();
-      await startCall(page);
-      expect(model.offer!.instructions).toContain("does not count here");
+      await startCall(page, model);
+      const { instructions } = await model.asked();
+      expect(instructions).toContain("does not count here");
     });
   });
 });

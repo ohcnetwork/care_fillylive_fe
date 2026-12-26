@@ -1,18 +1,4 @@
-import { type Config, MODES, type Mode } from "@/lib/config";
-
-/** What the speech provider offers. Medispeak accepts no others. */
-export const VOICES = [
-  "alloy",
-  "ash",
-  "ballad",
-  "cedar",
-  "coral",
-  "echo",
-  "marin",
-  "sage",
-  "shimmer",
-  "verse",
-];
+import type { Config } from "@/lib/config";
 
 /** Seconds that notes and drawings can stay. 0: until they are cleared. */
 export const NOTE_SECONDS = [10, 15, 30, 0];
@@ -42,10 +28,7 @@ export type Saving = number | "say_yes" | "press_yes";
 export interface Choices {
   enabled?: boolean;
   shortcut?: boolean;
-  mode?: Mode;
   language?: string | null;
-  speaks?: boolean;
-  voice?: string;
   saving?: Saving;
   noteSeconds?: number;
   history?: boolean;
@@ -53,13 +36,11 @@ export interface Choices {
   place?: Place;
 }
 
-export type Settings = Required<Omit<Choices, "voice">> & {
+export type Settings = Required<Choices> & {
   medispeakUrl: string;
   languages: string[];
   /** The one they speak. null: detected, and one of `languages`. */
   language: string | null;
-  /** null: the voice that Medispeak is set to. */
-  voice: string | null;
 };
 
 /**
@@ -86,11 +67,8 @@ export function settingsOf(config: Config, choices: Choices): Settings {
     medispeakUrl: config.medispeakUrl,
     enabled: choices.enabled !== false,
     shortcut: choices.shortcut !== false,
-    mode: pick(MODES, choices.mode, config.mode),
     language: pick<string | null>(config.languages, choices.language, null),
     languages: config.languages,
-    speaks: choices.speaks !== false,
-    voice: pick<string | null>(VOICES, choices.voice, null),
     saving: pick(savings, choices.saving, savings[0]),
     noteSeconds: pick(NOTE_SECONDS, choices.noteSeconds, DEFAULT_NOTE_SECONDS),
     history: config.history && choices.history !== false,

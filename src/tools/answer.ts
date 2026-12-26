@@ -24,6 +24,9 @@ export interface Writing {
   colour?: string;
 }
 
+/** What the model is told once its answer is on the screen. */
+export const WRITTEN = "Written, and they can see it.";
+
 const MAX_LINES = 8;
 const MAX_LETTERS = 300;
 

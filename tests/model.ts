@@ -1,228 +1,232 @@
-import { type Page, expect } from "@playwright/test";
+import { type Page, type Request, type Route, expect } from "@playwright/test";
 
-const MEDISPEAK = "http://medispeak.test/api/v2";
-export const SESSION = `${MEDISPEAK}/scribe_sessions/s1`;
-const CALLS = `${SESSION}/live_calls`;
+import { installVoice } from "./voice";
 
-interface Sent {
+export const MEDISPEAK_URL = "http://medispeak.test/api/v2";
+const RESPONSES = `${MEDISPEAK_URL}/scribe_sessions/s1/responses`;
+
+/** Silence between two things said. After 0.8 seconds the first one is over. */
+const PAUSE_MS = 1_500;
+
+/** Some tools take long, but nobody should wait longer than they do. */
+const OFTEN = { timeout: 40_000, intervals: [50] };
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "*",
+};
+
+interface Item {
   type: string;
-  at: number;
-  item?: {
-    type: string;
-    call_id?: string;
-    output?: string;
-    content?: { text: string }[];
-  };
+  role?: string;
+  content?: { text: string }[];
+  call_id?: string;
+  output?: string;
 }
 
-declare global {
-  interface Window {
-    model: {
-      answer(sdp: string): Promise<string>;
-      emit(event: object): void;
-      hangUp(): void;
-      sent: Sent[];
-      /** When the model last spoke, to time how fast the plugin answers. */
-      emitted: number;
-    };
-  }
+/** What Medispeak is asked for: the next step of a conversation. */
+interface Step {
+  instructions: string;
+  tools: { name: string }[];
+  items: Item[];
 }
 
-/** Runs in the page: the far end of a real WebRTC call. */
-function installModel() {
-  let peer: RTCPeerConnection;
-  let channel: RTCDataChannel;
-  window.model = {
-    sent: [],
-    emitted: 0,
-    async answer(sdp) {
-      peer = new RTCPeerConnection();
-      peer.ondatachannel = (event) => {
-        channel = event.channel;
-        channel.onmessage = ({ data }) =>
-          window.model.sent.push({
-            ...JSON.parse(data),
-            at: performance.now(),
-          });
-      };
-      await peer.setRemoteDescription({ type: "offer", sdp });
-      await peer.setLocalDescription();
-      // The provider's answer comes with its addresses, so this one does too.
-      while (peer.iceGatheringState !== "complete")
-        await new Promise((done) => setTimeout(done, 20));
-      return peer.localDescription!.sdp;
-    },
-    emit(event) {
-      window.model.emitted = performance.now();
-      channel.send(JSON.stringify(event));
-    },
-    hangUp: () => channel.close(),
-  };
-}
+const textOf = ({ output, content = [] }: Item) =>
+  output ?? content.map(({ text }) => text).join("");
 
-/**
- * Stands in for the speech model and for Medispeak. Tests say what the
- * clinician says and what the model decides; everything between is real.
- */
 /** What the model knows of a control from the line it got on it. */
-export function listed(line: string) {
+function listed(line: string) {
   const [, ref, name] = /^(e\d+) \S+ ("(?:[^"\\]|\\.)*")/.exec(line)!;
   return { ref, name: JSON.parse(name) as string };
 }
 
+/** The samples in a request to write something out. */
+function soundIn(form: string) {
+  const [boundary] = form.split("\r\n", 1);
+  const from = form.indexOf("data", form.indexOf("WAVEfmt ")) + 8;
+  return form.slice(from, form.indexOf(`\r\n${boundary}`, from));
+}
+
+/**
+ * Stands in for Medispeak and the two models behind it. Tests say what the
+ * clinician says and what the model decides. The microphone, the speech
+ * detector and everything after it are real.
+ */
 export class Model {
-  /** What the plugin asked Medispeak for when it opened the call. */
-  offer: {
-    instructions: string;
-    tools: { name: string }[];
-    languages: string[];
-    voice?: string;
-    output: string;
-  } | null = null;
-  reports: { usage: Record<string, number>; finished: boolean }[] = [];
-  /** The tokens those reports came with. */
-  tokens = new Set<string>();
-  /** Set to make Medispeak refuse the call, or end it at the next report. */
-  refuse: { status: number; code: string } | null = null;
-  endReason: string | null = null;
+  /** What the plugin asked CARE for when the call began. */
+  session: { mode: string; language: string[] } | null = null;
+  /** What was sent to be written out, as raw form data. */
+  utterances: string[] = [];
+  /** How often a pause was not the end, so that more was sent after it. */
+  superseded = 0;
+  /** The tokens that were used. */
+  tokens: string[] = [];
+  /** How many steps the model was asked for. */
+  steps = 0;
+  /** Set to refuse the next request, or every one. */
+  refuse: { status: number; code?: string; once?: boolean } | null = null;
+  #words: (string | null)[] = [];
+  #text: string | null = "";
+  #waiting: { route: Route; step: Step }[] = [];
+  #latest: Step | null = null;
   #ids = 0;
+  #lastTalk = 0;
 
   constructor(private readonly page: Page) {}
 
   async install() {
-    await this.page.addInitScript(installModel);
-    await this.page.route("**/api/care_filly/v1/medispeak/sessions", (route) =>
-      route.fulfill({
-        json: {
-          session_id: "care1",
-          medispeak_session_id: "s1",
-          token: "mss_test",
-        },
-      }),
-    );
-    await this.page.route(`${CALLS}**`, async (route) => {
-      const headers = { "Access-Control-Allow-Origin": "*" };
-      const request = route.request();
-      if (request.method() === "PATCH") {
-        this.reports.push(request.postDataJSON());
-        this.tokens.add(request.headers().authorization);
+    await this.page.addInitScript(installVoice);
+    // A step that Filly gave up needs no answer.
+    this.page.on("requestfailed", (request) => this.#forget(request));
+    await this.page.route(
+      "**/api/care_filly/v1/medispeak/sessions",
+      (route) => {
+        this.session = route.request().postDataJSON();
         return route.fulfill({
-          headers,
           json: {
-            id: 1,
-            status: this.endReason ? "ended" : "active",
-            end_reason: this.endReason,
+            session_id: "care1",
+            medispeak_session_id: "s1",
+            token: "mss_test",
           },
         });
+      },
+    );
+    await this.page.route(`${RESPONSES}**`, async (route) => {
+      const request = route.request();
+      if (request.method() === "OPTIONS")
+        return route.fulfill({ headers: CORS });
+      this.tokens.push(request.headers().authorization);
+      if (this.refuse) {
+        const { status, code, once } = this.refuse;
+        if (once) this.refuse = null;
+        return this.#refuse(route, status, code);
       }
-      if (this.refuse)
-        return route.fulfill({
-          headers,
-          status: this.refuse.status,
-          json: { error: { code: this.refuse.code, message: "No" } },
-        });
-      this.offer = request.postDataJSON();
-      const sdp = await this.page.evaluate(
-        (offer) => window.model.answer(offer),
-        request.postDataJSON().sdp,
-      );
-      return route.fulfill({
-        headers,
-        status: 201,
-        json: {
-          id: 1,
-          status: "active",
-          end_reason: null,
-          sdp,
-          token: "mss_call",
-        },
-      });
+      if (request.url() === RESPONSES) {
+        this.#latest = request.postDataJSON() as Step;
+        this.#waiting.push({ route, step: this.#latest });
+        return this.steps++;
+      }
+      const text = this.#write(request.postDataBuffer()!.toString("latin1"));
+      if (text === null) return this.#refuse(route, 502, "provider_error");
+      return route.fulfill({ headers: CORS, json: { text } });
     });
   }
 
-  emit(event: object) {
-    return this.page.evaluate((e) => window.model.emit(e), event);
+  /** The next words, or the same ones for what was sent before it was over. */
+  #write(form: string) {
+    const last = this.utterances.at(-1);
+    const before = last && soundIn(last);
+    const now = soundIn(form);
+    if (before && now.startsWith(before)) {
+      if (now.length > before.length) this.superseded++;
+      this.utterances.pop();
+    } else this.#text = this.#words.shift() ?? "";
+    this.utterances.push(form);
+    return this.#text;
   }
 
-  hangUp() {
-    return this.page.evaluate(() => window.model.hangUp());
+  #refuse(route: Route, status: number, code?: string) {
+    return route.fulfill({ status, headers: CORS, json: { error: { code } } });
   }
 
-  sent() {
-    return this.page.evaluate(() => window.model.sent);
+  #forget(request: Request) {
+    this.#waiting = this.#waiting.filter(
+      ({ route }) => route.request() !== request,
+    );
+  }
+
+  /**
+   * The clinician says this. Empty is only noise, and null could not be
+   * written out.
+   */
+  async hears(words: string | null = "", ms = 900) {
+    this.finds(words);
+    // Any sooner, and it would still be part of the last thing they said.
+    const quiet = Date.now() - this.#lastTalk;
+    if (quiet < PAUSE_MS) await this.page.waitForTimeout(PAUSE_MS - quiet);
+    await this.talk(ms);
+  }
+
+  /** Their answer to a question, after the time it takes to react. */
+  async answers(words: string | null) {
+    await this.page.waitForTimeout(700);
+    await this.hears(words);
+  }
+
+  /** What the next pieces of speech turn out to be. */
+  finds(...words: (string | null)[]) {
+    this.#words.push(...words);
+  }
+
+  async talk(ms = 900) {
+    await this.page.evaluate((ms) => window.talk(ms), ms);
+    this.#lastTalk = Date.now();
+  }
+
+  /** The languages that the last thing said may be in. */
+  languages() {
+    const fields = this.utterances
+      .at(-1)!
+      .matchAll(/name="languages\[\]"\s+(\w+)/g);
+    return [...fields].map(([, code]) => code);
+  }
+
+  /** Whether the model is being waited for. */
+  get isAsked() {
+    return this.#waiting.length > 0;
+  }
+
+  /** Waits until the model is asked for a step, without answering. */
+  async asked() {
+    await expect
+      .poll(() => this.isAsked, {
+        message: "the model was asked for a step",
+        ...OFTEN,
+      })
+      .toBe(true);
+    return this.#waiting[0].step;
+  }
+
+  /** The last result a tool gave, or the last thing that was said. */
+  async last() {
+    return textOf((await this.asked()).items.at(-1)!);
   }
 
   /** Text the plugin told the model outside of tool results. */
-  async told() {
-    return (await this.sent())
-      .flatMap(({ item }) => item?.content ?? [])
-      .map(({ text }) => text)
+  told() {
+    return (this.#latest?.items ?? [])
+      .filter(({ role }) => role === "system")
+      .map(textOf)
       .join("\n---\n");
   }
 
-  /** The reference of a control, from anything the plugin has sent so far. */
+  /** The latest reference of a control, from anything the model was told. */
   async ref(control: RegExp) {
     return (await this.control(control)).ref;
   }
 
   /** The same with its name, which is what it takes to press it. */
   async control(control: RegExp) {
-    const everything = async () =>
-      (await this.sent())
-        .flatMap(({ item }) => [
-          item?.output ?? "",
-          ...(item?.content ?? []).map(({ text }) => text),
-        ])
-        .join("\n")
-        .split("\n")
-        .filter((line) => control.test(line) && /^e\d+ /.test(line));
-    await expect
-      .poll(async () => (await everything()).length, {
-        message: `the model was told about ${control}`,
-      })
-      .toBeGreaterThan(0);
-    return listed((await everything()).at(-1)!);
-  }
-
-  async startsTalking() {
-    const id = `item_${++this.#ids}`;
-    await this.emit({
-      type: "input_audio_buffer.speech_started",
-      item_id: id,
-    });
-    return id;
-  }
-
-  /** One turn of the clinician. Without `caption` it could not be written out. */
-  async hears(words: string, { caption = true } = {}) {
-    const item_id = await this.startsTalking();
-    await this.emit({ type: "input_audio_buffer.speech_stopped", item_id });
-    if (caption)
-      await this.emit({
-        type: "conversation.item.input_audio_transcription.completed",
-        item_id,
-        transcript: words,
-        usage: { type: "duration", seconds: 1 },
-      });
-  }
-
-  /** The clinician's answer to a question, after the time it takes to react. */
-  async answers(words: string, options = {}) {
-    await this.page.waitForTimeout(700);
-    await this.hears(words, options);
+    const { items } = await this.asked();
+    const line = items
+      .map(textOf)
+      .join("\n")
+      .split("\n")
+      .findLast((line) => control.test(line) && /^e\d+ /.test(line));
+    expect(line, `the model was told about ${control}`).toBeDefined();
+    return listed(line!);
   }
 
   /** The model calls a tool. Returns what the tool answered. */
   async calls(name: string, args: object = {}) {
-    const id = await this.asks(name, args);
-    return this.answerTo(id);
+    return this.answerTo(await this.asks(name, args));
   }
 
   async asks(name: string, args: object = {}) {
     return (await this.decides([name, args]))[0];
   }
 
-  /** One turn of the model that calls these tools without speaking. */
+  /** The next step is to call these tools. Returns the ids of the calls. */
   async decides(...calls: [name: string, args?: object][]) {
     const output = calls.map(([name, args = {}]) => ({
       type: "function_call",
@@ -230,68 +234,38 @@ export class Model {
       call_id: `call_${++this.#ids}`,
       arguments: JSON.stringify(args),
     }));
-    await this.emit({ type: "response.created" });
-    await this.emit({
-      type: "response.done",
-      response: {
-        status: "completed",
-        output,
-        usage: {
-          input_token_details: { text_tokens: 100, cached_tokens: 0 },
-          output_token_details: { text_tokens: 10 },
-        },
-      },
-    });
+    await this.#answer(output);
     return output.map(({ call_id }) => call_id);
   }
 
-  /** The provider turns a reply down, like when too much came at once. */
-  async fails() {
-    await this.emit({ type: "response.created" });
-    await this.emit({
-      type: "response.done",
-      response: {
-        status: "failed",
-        status_details: { error: { code: "rate_limit_exceeded" } },
-      },
-    });
-  }
-
+  /** What a tool answered. The model is told with the next step. */
   async answerTo(id: string) {
-    const find = async () =>
-      (await this.sent()).find(({ item }) => item?.call_id === id)?.item
-        ?.output;
+    const find = () =>
+      this.#latest?.items.find(
+        ({ type, call_id }) =>
+          type === "function_call_output" && call_id === id,
+      )?.output;
     await expect
-      .poll(find, { message: "the tool answered", timeout: 40_000 })
+      .poll(find, { message: "the tool answered", ...OFTEN })
       .toBeDefined();
-    return (await find())!;
+    return find()!;
   }
 
-  /** Answers the way it does where the clinician wants nothing spoken. */
-  async writes(words: string) {
-    await this.emit({ type: "response.created" });
-    await this.emit({ type: "response.output_item.added" });
-    await this.emit({ type: "response.output_text.delta", delta: words });
-    await this.emit({
-      type: "response.done",
-      response: { status: "completed", output: [] },
-    });
+  /** The next step is only to say this. */
+  writes(text: string) {
+    const content = [{ type: "output_text", text }];
+    return this.#answer([{ type: "message", role: "assistant", content }]);
   }
 
-  async says(words: string) {
-    await this.emit({ type: "response.created" });
-    await this.emit({ type: "response.output_item.added" });
-    await this.emit({ type: "output_audio_buffer.started" });
-    await this.emit({
-      type: "response.output_audio_transcript.delta",
-      delta: words,
-    });
-    await this.emit({
-      type: "response.done",
-      response: { status: "completed", output: [] },
-    });
-    await this.emit({ type: "output_audio_buffer.stopped" });
+  /** The next step fails, like when too much was asked at once. */
+  async fails() {
+    await this.asked();
+    await this.#refuse(this.#waiting.shift()!.route, 502, "provider_error");
+  }
+
+  async #answer(output: object[]) {
+    await this.asked();
+    const { route } = this.#waiting.shift()!;
+    await route.fulfill({ headers: CORS, json: { output } });
   }
 }
-
-export const MEDISPEAK_URL = MEDISPEAK;

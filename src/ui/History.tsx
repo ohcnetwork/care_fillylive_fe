@@ -87,7 +87,7 @@ function Row({
   const { t, i18n } = useTranslation();
   const [isOpen, setIsOpen] = useState(false);
   const [asking, setAsking] = useState<"delete" | "patient" | null>(null);
-  const { sessionId, segments, mode, from, isDone } = recording;
+  const { sessionId, segments, from, isDone } = recording;
   const when = new Date(recording.startedAt).toLocaleString(i18n.language, {
     day: "numeric",
     month: "short",
@@ -98,7 +98,6 @@ function Row({
     [t("fillylive__history_segments"), segments],
     [t("fillylive__history_size"), sizeOf(recording.bytes, i18n.language)],
     [t("fillylive__history_from"), t(`fillylive__history_${from}`)],
-    [t("fillylive__history_mode"), mode && t(`fillylive__mode_${mode}`)],
   ];
 
   const use = async () => {

@@ -34,7 +34,6 @@ const DOING: Record<Doing, { status: string; mood: FillyState }> = {
   hearing: { status: "fillylive__listening", mood: "listening" },
   thinking: { status: "fillylive__thinking", mood: "thinking" },
   acting: { status: "fillylive__working", mood: "thinking" },
-  speaking: { status: "fillylive__speaking", mood: "talking" },
   muted: { status: "fillylive__muted", mood: "sleepy" },
 };
 
@@ -255,16 +254,15 @@ export function Corner({
 const READ_MS = 6_000;
 
 /** What Filly says, in a bubble that goes away by itself. */
-export function Words({ view: { activity, caption, speaks } }: { view: View }) {
+export function Words({ view: { caption } }: { view: View }) {
   const [read, setRead] = useState("");
 
   useEffect(() => {
-    if (!caption) setRead("");
-    if (!caption || activity === "speaking") return;
-    const ms = READ_MS + (speaks ? 0 : LETTER_MS * caption.length);
+    if (!caption) return setRead("");
+    const ms = READ_MS + LETTER_MS * caption.length;
     const timer = setTimeout(() => setRead(caption), ms);
     return () => clearTimeout(timer);
-  }, [caption, activity, speaks]);
+  }, [caption]);
 
   if (!caption || caption === read) return null;
   return (

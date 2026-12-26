@@ -94,7 +94,6 @@ export const test = base.extend<Fixtures>({
                   config: {
                     MEDISPEAK_API_URL: MEDISPEAK_URL,
                     FILLY_LANGUAGES: "en,ml",
-                    FILLY_MODE: "live",
                     ...settings,
                   },
                 },
@@ -163,6 +162,8 @@ export async function openOverview(
   );
   const overview = page.getByRole("tab", { name: "Overview" });
   await expect(overview).toHaveAttribute("aria-selected", "true");
+  // Among the last things that CARE shows.
+  await expect(page.getByRole("link", { name: "Add Symptom" })).toBeVisible();
   return overview;
 }
 
@@ -175,9 +176,16 @@ export const drawn = (
   what: "mouse" | "pen" | "timer" | "ring" | "ink",
 ) => filly(page).locator(`[data-fillylive=${what}]`);
 
-export async function startCall(page: Page) {
+/**
+ * Starts a call. With `model`, the clinician says something right away, because
+ * the model can do nothing before it is asked.
+ */
+export async function startCall(page: Page, model?: Model) {
   await filly(page).getByRole("button", { name: "Talk to Filly" }).click();
   await expect(filly(page).getByText("Listening")).toBeVisible();
+  if (!model) return;
+  await model.hears("Help me with this.");
+  await model.asked();
 }
 
 export { expect };

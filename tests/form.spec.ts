@@ -24,9 +24,9 @@ async function readForm(model: Model) {
   return form;
 }
 
-test.beforeEach(async ({ page, read, facilityId }) => {
+test.beforeEach(async ({ page, model, read, facilityId }) => {
   await openForm(page, read, facilityId, "nurses-homecare-form");
-  await startCall(page);
+  await startCall(page, model);
 });
 
 test("fills several answers at once and undoes them", async ({
@@ -60,8 +60,8 @@ test("knows how to fill the form without reading it first", async ({
   page,
   model,
 }) => {
-  await expect.poll(() => model.told()).toContain(GUIDE);
-  const guide = await model.told();
+  const guide = model.told();
+  expect(guide).toContain(GUIDE);
   expect(guide).toContain("- decimal: a number in the unit shown");
   expect(guide).toMatch(/"Pulse" \(decimal, \{Beats\}\/min\) = empty/);
   expect(guide).toContain("- medication_request: a new prescription");
@@ -101,9 +101,9 @@ test("learns about a form that opens during a call", async ({
       };
       return router.navigate({ href: to });
     }, href);
-  const guides = async () => (await model.told()).split(GUIDE).length - 1;
+  const guides = () => model.told().split(GUIDE).length - 1;
   const form = new URL(page.url()).pathname;
-  await expect.poll(guides).toBe(1);
+  expect(guides()).toBe(1);
 
   // Opened by Filly, it is part of what Filly is told about doing that.
   await goTo(`/facility/${facilityId}/settings/locations`);
@@ -114,6 +114,8 @@ test("learns about a form that opens during a call", async ({
   await goTo(`/facility/${facilityId}/settings/locations`);
   await expect(page.getByText("Ward A").first()).toBeVisible();
   await goTo(form);
+  await expect(page.getByLabel("Pulse")).toBeVisible();
+  await model.hears("The pulse is 84.");
   await expect.poll(guides).toBe(2);
 });
 
@@ -208,8 +210,7 @@ test("tells two medicines in one list apart", async ({ page, model }) => {
   await add("Paracetamol 500 mg tablet");
   await add("Amoxicillin 500 mg capsule");
   // CARE hides the page while a list is open. Back again, it is not news.
-  const [reported] = (await model.sent()).slice(-1);
-  expect(JSON.stringify(reported)).not.toContain("Systolic Blood Pressure");
+  expect(await model.last()).not.toContain("Systolic Blood Pressure");
 
   const often = await model.control(/combobox "Frequency" in "Amoxicillin/);
   await model.calls("press", often);

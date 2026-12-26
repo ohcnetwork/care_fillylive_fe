@@ -10,22 +10,16 @@ import { Page } from "@/page/page";
 import { type Approval, Gate, type Turn } from "@/safety/gate";
 import type { Drawing } from "@/tools/draw";
 import { openForm } from "@/tools/forms";
-import { ANSWER, STAY_SILENT, Tools, attempt } from "@/tools/tools";
-import {
-  type Opened,
-  type ServerEvent,
-  openCall,
-  openRecorded,
-} from "@/voice/call";
+import { Tools, attempt, isLast } from "@/tools/tools";
+import { openCall, openRecording } from "@/voice/call";
 import {
   CallFailed,
   type Ending,
   type FunctionCall,
   MedispeakSession,
 } from "@/voice/medispeak";
-import { type ResponseUsage, Usage } from "@/voice/usage";
+import type { Conversation, Reply } from "@/voice/responses";
 
-const REPORT_EVERY_MS = 60_000;
 const IDLE_MS = 120_000;
 /** How long a spoken yes may wait for its transcript. */
 const TRANSCRIPT_MS = 2_500;
@@ -38,12 +32,6 @@ const MAX_RETRIES = 4;
 const NOT_DONE =
   "Not done: the clinician started speaking. Listen to them first. Unless they take it back, it still has to be done, and before anything is saved.";
 const BUSY = "Not done: the clinician's own Yes is still being carried out.";
-
-interface ResponseDone {
-  status: string;
-  output?: FunctionCall[];
-  usage?: ResponseUsage;
-}
 
 /** What to do about history, and what to work from in place of a microphone. */
 export interface Source {
@@ -58,15 +46,6 @@ export interface Source {
   onReadable?(durationMs: number, facts: Facts, signal: AbortSignal): void;
 }
 
-const messageFrom = (role: "system" | "user", text: string) => ({
-  type: "conversation.item.create",
-  item: { type: "message", role, content: [{ type: "input_text", text }] },
-});
-
-interface PendingTurn extends Turn {
-  resolve(words: string | null): void;
-}
-
 /**
  * One call with Filly: passes what the clinician says to the model, carries
  * out what the model asks for through the gate, and keeps both honest about
@@ -76,34 +55,25 @@ interface PendingTurn extends Turn {
 export class Session {
   readonly #end = new AbortController();
   readonly #page = new Page();
-  readonly #usage = new Usage();
-  readonly #facts: Facts = {
-    sessionId: "",
-    mode: "plan",
-    segments: 0,
-    isDone: false,
-  };
+  readonly #facts: Facts = { sessionId: "", segments: 0, isDone: false };
   readonly #gate: Gate;
   readonly #tools: Tools;
   readonly #settings: Settings;
-  #opened: Opened | null = null;
-  #medispeak: MedispeakSession | null = null;
+  #conversation: Conversation | null = null;
+  /** null when Filly works from a recording. */
+  #microphone: MediaStream | null = null;
 
   /** Stops the action under way, if there is one. */
   #acting: AbortController | null = null;
   #hearing = false;
   #responding = false;
   #needsReply = false;
-  #turns = new Map<string, PendingTurn>();
-  #lastTurn: PendingTurn | null = null;
+  #lastTurn: Turn | null = null;
   #idle = 0;
   #form = 0;
-  #reports = 0;
   #retry = 0;
   #failures = 0;
   #foreseen = 0;
-  /** What is spoken now is already on the screen, as an answer. */
-  #answered = false;
   /** What is said in the recording, if that is what Filly works from. */
   #recorded?: string;
 
@@ -137,9 +107,7 @@ export class Session {
           .get()
           .drawings.filter(({ shape }) => !isAnswer || shape !== "answer");
         view.set({ drawings: [...others, drawing] });
-        if (!isAnswer) return;
-        this.#answered = true;
-        view.set({ heard: "" });
+        if (isAnswer) view.set({ heard: "" });
       },
       clear: () => view.set({ drawings: [] }),
     };
@@ -161,7 +129,6 @@ export class Session {
     for (const type of ["pointerdown", "keydown", "click"])
       addEventListener(type, this.#onTakeOver, { signal, capture: true });
 
-    const setting = settingOf(this.host, facilityId);
     const medispeak = MedispeakSession.create(
       this.#settings,
       facilityId,
@@ -170,27 +137,29 @@ export class Session {
     let words = "";
     try {
       medispeak.then(
-        (session) => {
-          this.#medispeak = session;
-          this.#facts.sessionId = session.id;
-        },
+        ({ id }) => (this.#facts.sessionId = id),
         () => {},
       );
       const opening = {
-        settings: this.#settings,
         medispeak,
-        brief: (settings: Settings) => ({
-          instructions: instructions(settings, setting),
+        brief: {
+          instructions: instructions(
+            this.#settings,
+            settingOf(this.host, facilityId),
+          ),
           tools: this.#tools.definitions(),
-          languages: settings.languages,
-        }),
+          languages: this.#settings.languages,
+        },
         foresee: (words: string) => this.#foresee(words),
-        onEvent: (event: ServerEvent) => this.#onEvent(event),
+        onSpeechStart: (words: Turn["words"]) => this.#onSpeech(words),
+        onSpeechEnd: () => this.#onSpeechEnd(),
+        onAsk: () => this.#onAsk(),
+        onReply: (reply: Reply) => void this.#onReply(reply),
         onLost: (ending: Ending) => this.end(ending),
         signal,
       };
       if (recording) {
-        const opened = await openRecorded({
+        const opened = await openRecording({
           ...opening,
           recording,
           onReadable: (durationMs, segments) => {
@@ -198,18 +167,20 @@ export class Session {
             onReadable(durationMs, this.#facts, signal);
           },
         });
-        this.#opened = opened;
+        this.#conversation = opened.conversation;
         words = opened.words;
-      } else this.#opened = await openCall(opening);
+      } else {
+        const opened = await openCall(opening);
+        this.#conversation = opened.conversation;
+        this.#microphone = opened.microphone;
+      }
     } catch (error) {
       return this.end(error instanceof CallFailed ? error.ending : "failed");
     }
     if (signal.aborted) return;
-    const { microphone, settings } = this.#opened;
-    this.#facts.mode = settings.mode;
-    if (microphone) onListening?.(microphone, this.#facts, signal);
+    if (this.#microphone) onListening?.(this.#microphone, this.#facts, signal);
     this.#tell(`The screen now:\n${this.#page.look()}`);
-    view.set({ phase: "live", speaks: this.#speaks });
+    view.set({ phase: "live" });
     if (words) await this.#passOn(words);
     else this.#introduceForm(0);
     signal.addEventListener(
@@ -226,7 +197,7 @@ export class Session {
     const guide = await this.#tools.introduceForm();
     if (guide) this.#tell(guide);
     this.#tell(RECORDED);
-    this.#send(messageFrom("user", words));
+    this.#conversation?.add("user", words);
     this.#needsReply = true;
     this.#replyIfNeeded();
   }
@@ -236,7 +207,7 @@ export class Session {
     const { caption, drawings } = view.get();
     this.#facts.isDone = true;
     this.end();
-    view.set({ caption, drawings, speaks: false });
+    view.set({ caption, drawings });
   }
 
   end(ending: Ending | null = null) {
@@ -250,22 +221,18 @@ export class Session {
     clearTimeout(this.#idle);
     clearTimeout(this.#form);
     clearTimeout(this.#retry);
-    clearInterval(this.#reports);
-    this.#lastTurn?.resolve(null);
-    // Medispeak hangs up by itself if this never arrives.
-    this.#medispeak?.report(this.#usage, true).catch(() => {});
     view.set({ ...QUIET, ending });
   }
 
   setMuted(muted: boolean) {
-    const tracks = this.#opened?.microphone?.getTracks() ?? [];
-    for (const track of tracks) track.enabled = !muted;
+    for (const track of this.#microphone?.getTracks() ?? [])
+      track.enabled = !muted;
     view.set({ muted });
   }
 
   /** The clinician pressed Yes on this card. */
   async approve(approval: Approval) {
-    this.#hush();
+    this.#conversation?.cancel();
     const outcome = await this.#act((signal) =>
       attempt(() => this.#gate.approve(approval, signal)),
     );
@@ -279,83 +246,27 @@ export class Session {
 
   /** The clinician pressed No on the card. */
   decline() {
-    this.#hush();
+    if (this.#responding) this.#conversation?.cancel();
     this.#gate.dismiss();
     this.#tell("The clinician pressed No on the screen. Leave it.");
   }
 
-  /** Where live voice is not set up, a call can end up without a voice. */
-  get #speaks() {
-    return this.#opened?.settings.speaks ?? this.#settings.speaks;
-  }
-
-  #send(event: object) {
-    this.#opened?.call.send(event);
-  }
-
-  #onEvent(event: ServerEvent) {
-    switch (event.type) {
-      case "input_audio_buffer.speech_started":
-        return this.#onSpeech(event.item_id as string);
-      case "input_audio_buffer.speech_stopped":
-        this.#hearing = false;
-        view.set({ activity: "thinking" });
-        return this.#stillHere();
-      case "conversation.item.input_audio_transcription.completed": {
-        const { transcript, usage } = event as unknown as {
-          transcript: string;
-          usage?: { seconds?: number };
-        };
-        this.#usage.addTranscription(usage?.seconds);
-        this.#settleTurn(event.item_id as string, transcript);
-        return view.set({ heard: transcript.trim() });
-      }
-      case "conversation.item.input_audio_transcription.failed":
-        return this.#settleTurn(event.item_id as string, null);
-      case "response.created":
-        this.#responding = true;
-        this.#needsReply = false;
-        clearTimeout(this.#retry);
-        return;
-      case "response.output_audio_transcript.delta":
-        if (this.#answered) return;
-      // falls through
-      case "response.output_text.delta":
-        return view.set({ caption: view.get().caption + event.delta });
-      case "response.output_item.added":
-        return view.set({ caption: "" });
-      case "output_audio_buffer.started":
-        return view.set({ activity: "speaking" });
-      case "output_audio_buffer.stopped":
-      case "output_audio_buffer.cleared":
-        if (view.get().activity === "speaking")
-          view.set({ activity: "listening" });
-        return;
-      case "response.done":
-        return void this.#onResponse(event.response as ResponseDone);
-      case "error": {
-        const { code } = event.error as { code?: string };
-        // Our request crossed one the provider made itself; ask again after it.
-        if (code === "conversation_already_has_active_response")
-          this.#needsReply = true;
-      }
-    }
+  #onSpeechEnd() {
+    this.#hearing = false;
+    view.set({ activity: "thinking" });
+    this.#stillHere();
   }
 
   /** The clinician started talking: stop, and catch the model up. */
-  #onSpeech(id: string) {
+  #onSpeech(words: Turn["words"]) {
     this.#hearing = true;
     this.#facts.segments++;
-    this.#answered = false;
     this.#acting?.abort();
     this.#stillHere();
 
-    let resolve: PendingTurn["resolve"] = () => {};
-    const words = new Promise<string | null>((done) => (resolve = done));
-    const turn = { startedAt: performance.now(), words, resolve };
-    this.#turns.set(id, turn);
-    this.#lastTurn = turn;
+    this.#lastTurn = { startedAt: performance.now(), words };
     view.set({ activity: "hearing", heard: "", caption: "" });
+    void words.then((heard) => heard !== null && view.set({ heard }));
 
     // They may have moved on by hand. Said now, it reaches the model before
     // the words they are still speaking, and saves it a look.
@@ -382,18 +293,17 @@ export class Session {
     };
   }
 
-  #settleTurn(id: string, words: string | null) {
-    this.#turns.get(id)?.resolve(words);
-    this.#turns.delete(id);
+  #onAsk() {
+    this.#responding = true;
+    this.#needsReply = false;
+    clearTimeout(this.#retry);
   }
 
-  async #onResponse({ status, output = [], usage }: ResponseDone) {
+  async #onReply({ status, calls, text }: Reply) {
     this.#responding = false;
     this.#stillHere();
-    if (usage) this.#meter(usage);
-
-    const calls = output.filter(({ type }) => type === "function_call");
-    if (calls.length) await this.#carryOut(calls, status !== "completed");
+    if (text) view.set({ caption: text });
+    if (calls.length) await this.#carryOut(calls);
     if (status === "failed") return this.#askAgain();
     this.#failures = 0;
     const over = !this.#needsReply && !this.#responding;
@@ -421,23 +331,17 @@ export class Session {
     );
   }
 
-  async #carryOut(calls: FunctionCall[], cancelled: boolean) {
-    const isLast = (name: string) =>
-      // Silence chosen alongside an action was chosen before its result.
-      name === STAY_SILENT || (name === ANSWER && !this.#speaks);
-    const answer = ({ name, call_id }: FunctionCall, output: string) => {
-      this.#send({
-        type: "conversation.item.create",
-        item: { type: "function_call_output", call_id, output },
-      });
-      if (!isLast(name)) this.#needsReply = true;
+  async #carryOut(calls: FunctionCall[]) {
+    const answer = (call: FunctionCall, output: string) => {
+      this.#conversation?.answer(call, output);
+      if (!isLast(call.name, output)) this.#needsReply = true;
     };
     // One pair of hands: never two actions on the screen at once.
     if (this.#acting) return calls.forEach((call) => answer(call, BUSY));
 
     await this.#act(async (signal) => {
       for (const call of calls) {
-        const stopped = cancelled || signal.aborted || this.#hearing;
+        const stopped = signal.aborted || this.#hearing;
         const context = {
           signal,
           turn: this.#heardTurn(),
@@ -482,11 +386,11 @@ export class Session {
     if (!this.#needsReply || this.#responding) return;
     if (this.#hearing || this.#acting) return;
     this.#needsReply = false;
-    this.#send({ type: "response.create" });
+    this.#conversation?.ask();
   }
 
   #tell(text: string, answer = false) {
-    this.#send(messageFrom("system", text));
+    this.#conversation?.add("system", text);
     if (!answer) return;
     this.#needsReply = true;
     this.#replyIfNeeded();
@@ -503,12 +407,6 @@ export class Session {
     }, ms);
   }
 
-  /** Stops Filly's voice mid-sentence. */
-  #hush() {
-    if (this.#responding) this.#send({ type: "response.cancel" });
-    this.#send({ type: "output_audio_buffer.clear" });
-  }
-
   #onTakeOver = (event: Event) => {
     // Filly's own clicks and keys are not the clinician's.
     if (!event.isTrusted || !(event.target instanceof Element)) return;
@@ -519,19 +417,6 @@ export class Session {
     if (event.type !== "pointerdown") this.#gate.dismiss();
     view.set({ target: null });
   };
-
-  #meter(usage: ResponseUsage) {
-    this.#usage.addResponse(usage);
-    if (this.#reports) return;
-    const report = async () => {
-      const ending = await this.#medispeak
-        ?.report(this.#usage)
-        .catch(() => null);
-      if (ending) this.end(ending);
-    };
-    this.#reports = window.setInterval(report, REPORT_EVERY_MS);
-    void report();
-  }
 
   #stillHere() {
     clearTimeout(this.#idle);

@@ -5,13 +5,11 @@ import { useTranslation } from "react-i18next";
 
 import { view } from "@/agent/view";
 import { KEPT_HOURS } from "@/history/recordings";
-import { MODES } from "@/lib/config";
 import {
   type Choices,
   NOTE_SECONDS,
   SIZE,
   type Saving,
-  VOICES,
   savingsAt,
 } from "@/lib/settings";
 import { Button } from "@/ui/Button";
@@ -213,7 +211,6 @@ export function SettingsPage() {
 
   if (!config || !settings) return null;
 
-  const canSpeak = settings.mode === "live";
   const { size, place } = settings;
   const corner = CORNERS.find(({ x, y }) => x === place.x && y === place.y);
 
@@ -308,24 +305,6 @@ export function SettingsPage() {
         title={t("fillylive__settings_talking")}
         about={t("fillylive__settings_talking_about")}
       >
-        <fieldset className="py-4">
-          <legend className="float-left mb-2 w-full font-medium">
-            {t("fillylive__mode")}
-          </legend>
-          <div className="clear-both grid gap-2 sm:grid-cols-2">
-            {MODES.map((mode) => (
-              <Option
-                key={mode}
-                type="radio"
-                name="fillylive-mode"
-                label={t(`fillylive__mode_${mode}`)}
-                note={t(`fillylive__mode_${mode}_about`)}
-                checked={settings.mode === mode}
-                onChange={() => change({ mode })}
-              />
-            ))}
-          </div>
-        </fieldset>
         {settings.languages.length > 1 && (
           <Select
             label={t("fillylive__language")}
@@ -350,32 +329,6 @@ export function SettingsPage() {
         title={t("fillylive__settings_answers")}
         about={t("fillylive__settings_answers_about")}
       >
-        <Switch
-          label={t("fillylive__speaks")}
-          note={t(
-            !canSpeak
-              ? "fillylive__speaks_plan_about"
-              : settings.speaks
-                ? "fillylive__speaks_about"
-                : "fillylive__speaks_off_about",
-          )}
-          disabled={!canSpeak}
-          checked={canSpeak && settings.speaks}
-          onChange={onSwitch("speaks")}
-        />
-        <Select
-          label={t("fillylive__voice")}
-          disabled={!canSpeak || !settings.speaks}
-          value={settings.voice ?? ""}
-          onChange={({ target }) => change({ voice: target.value })}
-        >
-          <option value="">{t("fillylive__voice_default")}</option>
-          {VOICES.map((voice) => (
-            <option key={voice} value={voice}>
-              {voice[0].toUpperCase() + voice.slice(1)}
-            </option>
-          ))}
-        </Select>
         <Select
           label={t("fillylive__notes")}
           value={settings.noteSeconds}

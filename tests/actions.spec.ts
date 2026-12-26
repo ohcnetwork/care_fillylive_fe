@@ -1,8 +1,8 @@
 import { drawn, expect, openLocations, startCall, test } from "./care";
 
-test.beforeEach(async ({ page, facilityId }) => {
+test.beforeEach(async ({ page, model, facilityId }) => {
   await openLocations(page, facilityId);
-  await startCall(page);
+  await startCall(page, model);
 });
 
 test("opens pages and says what changed", async ({ page, model }) => {
@@ -73,23 +73,6 @@ test("undoes its last change, but not what someone typed since", async ({
   await search.fill("Pharmacy");
   expect(await model.calls("undo")).toContain("has changed since");
   await expect(search).toHaveValue("Pharmacy");
-});
-
-test("stops as soon as the clinician speaks", async ({ page, model }) => {
-  await model.calls("press", await model.control(/button "Add Location"/));
-  const name = await model.ref(/textbox "Name"/);
-  const form = await model.ref(/combobox "Location Form"/);
-
-  await model.startsTalking();
-  const result = await model.calls("fill", {
-    fields: [
-      { ref: name, value: "Ward Seven" },
-      { ref: form, value: "Ward" },
-    ],
-  });
-
-  expect(result).toContain("Not done: the clinician started speaking");
-  await expect(page.getByRole("dialog").getByLabel("Name")).toHaveValue("");
 });
 
 test("stops when the clinician takes the mouse", async ({ page, model }) => {

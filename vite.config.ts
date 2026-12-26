@@ -13,7 +13,7 @@ const versionOf = (folder: string) =>
 const VAD_DIRECTORY = `vad/${versionOf(VAD)}-${versionOf(ORT)}`;
 
 /**
- * Plan mode's speech detector loads these by name from one folder. The folder
+ * The speech detector loads these by name from one folder. The folder
  * has the versions in it, so browsers may keep them: see public/_headers.
  */
 const speechDetector: Plugin = {

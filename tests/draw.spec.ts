@@ -8,9 +8,9 @@ import {
   test,
 } from "./care";
 
-test.beforeEach(async ({ page, facilityId }) => {
+test.beforeEach(async ({ page, model, facilityId }) => {
   await openLocations(page, facilityId);
-  await startCall(page);
+  await startCall(page, model);
 });
 
 test("draws on words and controls, and types beside them", async ({
@@ -75,10 +75,11 @@ test("draws and writes in the colour that was asked for", async ({
     ["#7c3aed", "rgb(124, 58, 237)", "rgb(255, 255, 255)"],
     ["yellow", "rgb(255, 255, 0)", "rgb(0, 0, 0)"],
   ]) {
-    await model.calls("answer", { title: "**3** wards", colour });
+    await model.decides(["answer", { title: "**3** wards", colour }]);
     await expect(last).toHaveCSS("color", back);
     await expect(cross).toHaveCSS("background-color", back);
     await expect(cross).toHaveCSS("color", front);
+    await model.hears("In another colour.");
   }
 });
 
@@ -220,7 +221,7 @@ test("follows what it was drawn on", async ({
   facilityId,
 }) => {
   await openForm(page, read, facilityId, "nurses-homecare-form");
-  await startCall(page);
+  await startCall(page, model);
   await model.calls("draw", {
     marks: [{ shape: "box", on: "Visit Duration" }],
   });
@@ -248,7 +249,7 @@ test("what it writes can be put anywhere, and stays there", async ({
   facilityId,
 }) => {
   await openForm(page, read, facilityId, "nurses-homecare-form");
-  await startCall(page);
+  await startCall(page, model);
   await model.calls("draw", {
     marks: [{ shape: "arrow", on: "Visit Duration", text: "How long it was" }],
   });

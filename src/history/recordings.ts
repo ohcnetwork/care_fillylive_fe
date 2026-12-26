@@ -3,7 +3,6 @@
  * or used again. It is a convenience: where the browser has no room for it or
  * does not allow it, everything else goes on without.
  */
-import type { Mode } from "@/lib/config";
 
 const DATABASE = "care_fillylive";
 /** What is known about each recording. */
@@ -20,7 +19,6 @@ const KEPT_BYTES = 400 * 1024 * 1024;
 export interface Facts {
   /** CARE's id of it, which it is filed under there and in Medispeak. */
   sessionId: string;
-  mode: Mode;
   /** How many times somebody spoke. */
   segments: number;
   /** Whether Filly got to the end of it. */

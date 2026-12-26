@@ -17,13 +17,11 @@ export interface Target {
 /** What the clinician sees of a call. */
 export interface View {
   phase: "idle" | "connecting" | "live";
-  activity: "listening" | "hearing" | "thinking" | "acting" | "speaking";
+  activity: "listening" | "hearing" | "thinking" | "acting";
   muted: boolean;
   /** Filly works from a recording, so it does not listen. */
   recorded: boolean;
-  /** Whether Filly can be heard, or only read. */
-  speaks: boolean;
-  /** Filly's latest words, as they are spoken. */
+  /** What Filly last had to say. */
   caption: string;
   /** The clinician's latest words, as they were understood. */
   heard: string;
@@ -39,7 +37,6 @@ export const QUIET: View = {
   activity: "listening",
   muted: false,
   recorded: false,
-  speaks: true,
   caption: "",
   heard: "",
   approval: null,

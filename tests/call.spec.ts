@@ -1,50 +1,54 @@
+import type { Page } from "@playwright/test";
+
 import { drawn, expect, filly, openLocations, startCall, test } from "./care";
+
+const facilityOf = (page: Page) => page.url().match(/facility\/([^/]+)/)![1];
 
 test.beforeEach(async ({ page, facilityId }) => {
   await openLocations(page, facilityId);
 });
 
-test("starts, reports what was used, and stops", async ({ page, model }) => {
+test("starts, knows who is talking, and stops", async ({ page, model }) => {
   await startCall(page);
-  expect(model.offer!.instructions).toContain("English, Malayalam");
-  // Who, where and when, so "my" and "next week" mean something.
-  expect(model.offer!.instructions).toMatch(
-    /The clinician talking to you is \S+ \S+.*signed in to CARE as care-fac-admin, with the role /,
-  );
-  expect(model.offer!.instructions).toMatch(/They are working at \S+/);
-  expect(model.offer!.instructions).toMatch(
-    /It is \w+ \d{4}-\d\d-\d\d \d\d:\d\d\. .* Next week is from Monday \d{4}-/,
-  );
-  // Patients' details stay out of what Medispeak is sent.
-  expect(model.offer!.instructions).not.toContain("Ward A");
-
   await model.hears("hello");
   await expect(filly(page).getByText("“hello”")).toBeVisible();
-  await model.calls("look");
-  await expect.poll(() => model.reports.length).toBe(1);
+  const { instructions } = await model.asked();
+  expect(instructions).toContain("English, Malayalam");
+  // Who, where and when, so "my" and "next week" mean something.
+  expect(instructions).toMatch(
+    /The clinician talking to you is \S+ \S+.*signed in to CARE as care-fac-admin, with the role /,
+  );
+  expect(instructions).toMatch(/They are working at \S+/);
+  expect(instructions).toMatch(
+    /It is \w+ \d{4}-\d\d-\d\d \d\d:\d\d\. .* Next week is from Monday \d{4}-/,
+  );
+  // The same for everyone else here, so the provider can cache it.
+  expect(instructions).not.toContain("Ward A");
+  expect(model.session).toEqual({
+    facility_id: facilityOf(page),
+    mode: "responses",
+    language: ["en", "ml"],
+  });
 
-  await model.says("Vitals are open.");
+  await model.writes("Vitals are open.");
   await expect(filly(page).getByText("Vitals are open.")).toBeVisible();
 
   await filly(page).getByRole("button", { name: "Stop" }).click();
   await expect(
     filly(page).getByRole("button", { name: "Talk to Filly" }),
   ).toBeVisible();
-  await expect.poll(() => model.reports.at(-1)?.finished).toBe(true);
-  // The call's own token, because the first one may run out before it ends.
-  expect([...model.tokens]).toEqual(["Bearer mss_call"]);
-  expect(model.reports.at(-1)?.usage).toMatchObject({
-    text_input: 100,
-    text_output: 10,
-    transcription_seconds: 1,
-  });
+  // Nothing they say now is sent anywhere.
+  const sent = model.utterances.length;
+  await model.talk();
+  await page.waitForTimeout(1_000);
+  expect(model.utterances).toHaveLength(sent);
 });
 
 test("answers in a small plain bubble", async ({ page, model }) => {
-  await startCall(page);
+  await startCall(page, model);
   const words =
     "Which encounter do you mean, the one in progress for 2 days, or one of the others?";
-  await model.says(words);
+  await model.writes(words);
   const answer = filly(page).getByText(words);
   await expect(answer).toBeVisible();
   expect((await answer.boundingBox())!.width).toBeLessThan(300);
@@ -52,7 +56,7 @@ test("answers in a small plain bubble", async ({ page, model }) => {
 });
 
 test("its mouse has CARE's own colour", async ({ page, model }) => {
-  await startCall(page);
+  await startCall(page, model);
   const primary = await page.evaluate(() => {
     const probe = document.body.appendChild(document.createElement("i"));
     probe.style.color = "var(--primary)";
@@ -92,39 +96,37 @@ test("Control and Option start and stop a call", async ({ page }) => {
   await expect(start).toBeVisible();
 });
 
-test("replies once after a tool, and not over the clinician", async ({
+test("asks once after a tool, and not while they talk", async ({
   page,
   model,
 }) => {
-  await startCall(page);
-  const replies = async () =>
-    (await model.sent()).filter(({ type }) => type === "response.create")
-      .length;
-  await model.calls("look");
-  await expect.poll(replies).toBe(1);
-
-  await model.startsTalking();
+  await startCall(page, model);
   await model.calls("look");
   await page.waitForTimeout(300);
-  expect(await replies()).toBe(1);
+  expect(model.steps).toBe(2);
+
+  await model.decides(["press", await model.control(/button "Add Location"/)]);
+  // Long enough for the press to be over while they are still talking.
+  await model.hears("and now something longer", 2_500);
+  expect(model.steps).toBeLessThanOrEqual(3);
+  expect(model.isAsked).toBe(false);
+  expect(await model.last()).toBe("and now something longer");
 });
 
 test("asks again when the model could not answer", async ({ page, model }) => {
-  await startCall(page);
-  const replies = async () =>
-    (await model.sent()).filter(({ type }) => type === "response.create")
-      .length;
-  await model.hears("open the vitals form");
-  const before = await replies();
+  await startCall(page, model);
+  const { steps } = model;
   await model.fails();
   await expect(filly(page).getByRole("status")).toHaveText("Thinking…");
-  await expect.poll(replies).toBe(before + 1);
+  await expect.poll(() => model.steps).toBe(steps + 1);
 
   // What they say in between gets its own reply.
   await model.fails();
-  await model.says("Which patient?");
+  await model.hears("the vitals form");
+  await model.writes("Which patient?");
+  const asked = model.steps;
   await page.waitForTimeout(2_500);
-  expect(await replies()).toBe(before + 1);
+  expect(model.steps).toBe(asked);
 });
 
 test("stays silent when the model has nothing to add", async ({
@@ -132,22 +134,18 @@ test("stays silent when the model has nothing to add", async ({
   model,
 }) => {
   await startCall(page);
-  const replies = async () =>
-    (await model.sent()).filter(({ type }) => type === "response.create")
-      .length;
-
   // What it understood is there for as long as it takes to check it.
   const status = filly(page).getByRole("status");
-  await model.hears("open the encounters");
-  await expect(status).toHaveText("“open the encounters”");
-  await model.calls("stay_silent");
+  await model.hears("what about the encounters");
+  await expect(status).toHaveText("“what about the encounters”");
+  await model.decides(["stay_silent"]);
   await expect(status).toHaveText("Listening", { timeout: 10_000 });
-  await page.waitForTimeout(300);
-  expect(await replies()).toBe(0);
+  expect(model.isAsked).toBe(false);
 
   // Chosen before the look had an answer, so it does not count.
+  await model.hears("look at this");
   await model.decides(["look"], ["stay_silent"]);
-  await expect.poll(replies).toBe(1);
+  await model.asked();
 });
 
 test("turns the microphone off and on", async ({ page }) => {
@@ -160,19 +158,22 @@ test("turns the microphone off and on", async ({ page }) => {
   await expect(filly(page).getByRole("status")).toHaveText("Listening");
 });
 
-for (const [status, code, message] of [
-  [402, "usage_limit_exceeded", "has used up its voice minutes"],
-  [502, "provider_error", "The call with Filly was lost"],
-] as const) {
-  test(`explains ${code}`, async ({ page, model }) => {
-    model.refuse = { status, code };
+for (const [status, reason] of [
+  [403, "don't have access to Filly"],
+  [502, "The call with Filly was lost"],
+] as const)
+  test(`explains why a call cannot start, after a ${status}`, async ({
+    page,
+  }) => {
+    await page.route("**/care_filly/v1/medispeak/sessions", (route) =>
+      route.fulfill({ status, json: {} }),
+    );
     await filly(page).getByRole("button", { name: "Talk to Filly" }).click();
-    await expect(filly(page).getByRole("alert")).toContainText(message);
+    await expect(filly(page).getByRole("alert")).toContainText(reason);
     await expect(
       filly(page).getByRole("button", { name: "Talk to Filly" }),
     ).toBeVisible();
   });
-}
 
 test("explains a blocked microphone", async ({ page }) => {
   await page.evaluate(() => {
@@ -183,21 +184,6 @@ test("explains a blocked microphone", async ({ page }) => {
   await expect(filly(page).getByRole("alert")).toContainText(
     "needs your microphone",
   );
-});
-
-test("stops when Medispeak ends the call or the line drops", async ({
-  page,
-  model,
-}) => {
-  await startCall(page);
-  model.endReason = "time_limit";
-  await model.calls("look").catch(() => {});
-  await expect(filly(page).getByRole("alert")).toContainText("time limit");
-
-  model.endReason = null;
-  await startCall(page);
-  await model.hangUp();
-  await expect(filly(page).getByRole("alert")).toContainText("was lost");
 });
 
 test("is only offered to staff inside a facility", async ({ page }) => {

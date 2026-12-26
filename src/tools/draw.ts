@@ -12,6 +12,7 @@ import {
 } from "@/page/places";
 import {
   type Answer,
+  WRITTEN,
   type Writing,
   answerOf,
   isQuestion,
@@ -159,7 +160,7 @@ export class Drawer {
       paths: [],
       answer,
     });
-    return "Written, and they can see it.";
+    return WRITTEN;
   }
 
   /** Where this is now. An answer stays there when the page is scrolled. */

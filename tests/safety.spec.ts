@@ -65,7 +65,7 @@ test.beforeEach(async ({ page, facilityId }) => {
 
 test("saves only after a spoken yes", async ({ page, model }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
 
   expect(await reachSave(model)).toContain("Not pressed yet");
   const card = filly(page).getByRole("alert");
@@ -73,32 +73,43 @@ test("saves only after a spoken yes", async ({ page, model }) => {
 
   // The model claiming a yes is not enough; the clinician has to say it.
   expect(await model.calls("confirm")).toContain("has not answered yet");
-  await page.waitForTimeout(700);
-  for (const words of [
-    "yes but change the name",
-    "is it saved?",
-    "is that ok",
-    "okay?",
-    "correct that",
-    "हाँ?",
-    "no",
-    "yes no wait",
-    "the patient said okay to the surgery",
-    "ശരിയല്ല",
-    "क्या हो रहा है",
-  ]) {
-    await model.hears(words);
-    expect(await model.calls("confirm"), words).toContain("not a plain yes");
-  }
   expect(saves).toHaveLength(0);
 
-  await model.hears("അതെ, സേവ് ചെയ്തോളൂ");
+  await model.answers("അതെ, സേവ് ചെയ്തോളൂ");
   const result = await model.calls("confirm");
   expect(result).toContain("CARE accepted the change");
   expect(saves).toHaveLength(1);
   expect(saves[0]).toMatchObject({ name: "Ward Seven", form: "wa" });
   await expect(card).toBeHidden();
 });
+
+for (const [kind, answers] of [
+  [
+    "a question",
+    ["is it saved?", "is that ok", "okay?", "हाँ?", "क्या हो रहा है"],
+  ],
+  [
+    "a no or a change",
+    [
+      "yes but change the name",
+      "correct that",
+      "no",
+      "yes no wait",
+      "the patient said okay to the surgery",
+      "ശരിയല്ല",
+    ],
+  ],
+] as const)
+  test(`does not take ${kind} for a yes`, async ({ page, model }) => {
+    const saves = await catchSaves(page);
+    await startCall(page, model);
+    await reachSave(model);
+    for (const words of answers) {
+      await model.answers(words);
+      expect(await model.calls("confirm"), words).toContain("not a plain yes");
+    }
+    expect(saves).toHaveLength(0);
+  });
 
 test.describe("after being asked to save", () => {
   /** The clinician asks, and the model presses. Returns once the card is up. */
@@ -118,7 +129,7 @@ test.describe("after being asked to save", () => {
 
   test("saves by itself after a countdown, once", async ({ page, model }) => {
     const saves = await catchSaves(page);
-    await startCall(page);
+    await startCall(page, model);
     const press = await askToSave(model, "save it");
     await expect(cardOf(page)).toContainText(COUNTING);
     // It runs down at the tip of Filly's mouse, which points at the button.
@@ -153,7 +164,7 @@ test.describe("after being asked to save", () => {
 
   test("waits for a yes once the clinician speaks", async ({ page, model }) => {
     const saves = await catchSaves(page);
-    await startCall(page);
+    await startCall(page, model);
     const press = await askToSave(model, "save it");
     await expect(cardOf(page)).toContainText(COUNTING);
     await model.hears("hold on");
@@ -169,7 +180,7 @@ test.describe("after being asked to save", () => {
 
   test("waits for a yes once the mouse moves", async ({ page, model }) => {
     const saves = await catchSaves(page);
-    await startCall(page);
+    await startCall(page, model);
     await askToSave(model, "save it");
     await expect(cardOf(page)).toContainText(COUNTING);
     await page.mouse.move(300, 300);
@@ -191,7 +202,7 @@ test.describe("after being asked to save", () => {
 
   test("stops for Cancel, until it is asked again", async ({ page, model }) => {
     const saves = await catchSaves(page);
-    await startCall(page);
+    await startCall(page, model);
     const press = await askToSave(model, "save it");
     await filly(page).getByRole("button", { name: "Cancel" }).click();
     expect(await model.answerTo(press)).toContain("Leave it");
@@ -205,13 +216,12 @@ test.describe("after being asked to save", () => {
     expect(saves).toHaveLength(1);
   });
 
-  test("goes by what was said, in every language", async ({ page, model }) => {
+  test("only asks when they did not ask to save", async ({ page, model }) => {
     const saves = await catchSaves(page);
-    await startCall(page);
+    await startCall(page, model);
     await askToSave(model, "name is ward seven");
     await expect(cardOf(page)).toContainText("Press “Create”?");
     const button = await model.control(/button "Create"/);
-
     for (const words of [
       "don't save it yet",
       "വേണ്ട, സേവ് ചെയ്യരുത്",
@@ -221,28 +231,29 @@ test.describe("after being asked to save", () => {
       const answer = await model.calls("press", button);
       expect(answer, words).toMatch(/^Not pressed yet/);
     }
-    for (const words of [
-      "create it",
-      "सेव कर दो",
-      "സേവ് ചെയ്യൂ",
-      "சேமிக்கவும்",
-      "ಸೇವ್ ಮಾಡಿ",
-      "सेव्ह करा",
-    ]) {
-      await model.hears(words);
-      const press = await model.asks("press", button);
-      await expect(cardOf(page), words).toContainText(COUNTING);
-      await model.startsTalking();
-      await model.answerTo(press);
-    }
     expect(saves).toHaveLength(0);
   });
+
+  for (const words of [
+    "create it",
+    "सेव कर दो",
+    "സേവ് ചെയ്യൂ",
+    "சேமிக்கவும்",
+    "ಸೇವ್ ಮಾಡಿ",
+    "सेव्ह करा",
+  ])
+    test(`counts down for “${words}”`, async ({ page, model }) => {
+      await catchSaves(page);
+      await startCall(page, model);
+      await askToSave(model, words);
+      await expect(cardOf(page)).toContainText(COUNTING);
+    });
 
   test("counts down for a draft only when that is named", async ({
     page,
     model,
   }) => {
-    await startCall(page);
+    await startCall(page, model);
     await page.evaluate(() =>
       document
         .querySelector("main")!
@@ -262,14 +273,14 @@ test.describe("after being asked to save", () => {
       await model.hears(`${name} it`);
       const press = await model.asks("press", button);
       await expect(cardOf(page)).toContainText(`Pressing “${name}” in 3s`);
-      await model.startsTalking();
+      await model.hears("hold on");
       await model.answerTo(press);
     }
   });
 
   test("counts down only for everyday steps", async ({ page, model }) => {
     const saves = await catchSaves(page);
-    await startCall(page);
+    await startCall(page, model);
     await addToPage(page, "<button>Rebalance</button>", "click");
     await page.evaluate(() =>
       document.querySelector("main")!.insertAdjacentHTML(
@@ -304,7 +315,7 @@ test.describe("after being asked to save", () => {
       test.use(off);
       test("always asks", async ({ page, model }) => {
         const saves = await catchSaves(page);
-        await startCall(page);
+        await startCall(page, model);
         const press = await askToSave(model, "save it");
         expect(await model.answerTo(press)).toMatch(/^Not pressed yet/);
         await expect(cardOf(page)).toContainText("Press “Create”?");
@@ -318,7 +329,7 @@ test("saves when Yes is pressed, with CARE's dialog still open", async ({
   model,
 }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await reachSave(model);
 
   await filly(page).getByRole("button", { name: "Yes" }).click();
@@ -326,14 +337,12 @@ test("saves when Yes is pressed, with CARE's dialog still open", async ({
   await expect
     .poll(() => model.told())
     .toMatch(/pressed Yes on the screen[^]*CARE accepted the change/);
-  await expect
-    .poll(async () => (await model.sent()).at(-1)?.type)
-    .toBe("response.create");
+  await model.asked();
 });
 
 test("leaves it when No is pressed", async ({ page, model }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await reachSave(model);
 
   await filly(page).getByRole("button", { name: "No" }).click();
@@ -346,7 +355,7 @@ test("leaves it when No is pressed", async ({ page, model }) => {
 
 test("never claims a save that CARE refused", async ({ page, model }) => {
   await catchSaves(page, 400);
-  await startCall(page);
+  await startCall(page, model);
   await reachSave(model);
   await model.answers("yes");
 
@@ -360,9 +369,9 @@ test("asks for a press when the yes could not be written out", async ({
   model,
 }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await reachSave(model);
-  await model.answers("yes", { caption: false });
+  await model.answers(null);
 
   expect(await model.calls("confirm")).toContain("press Yes on the screen");
   expect(saves).toHaveLength(0);
@@ -371,7 +380,7 @@ test("asks for a press when the yes could not be written out", async ({
 
 test("a yes does not carry over to another page", async ({ page, model }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await reachSave(model);
   // By hand, the way the clinician would move on to something else.
   await page
@@ -386,7 +395,7 @@ test("a yes does not carry over to another page", async ({ page, model }) => {
 
 test("a new change withdraws the question", async ({ page, model }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await reachSave(model);
   await model.calls("fill", {
     fields: [{ ref: await model.ref(/textbox "Name"/), value: "Ward Eight" }],
@@ -401,7 +410,7 @@ test("leaves what cannot be undone to the clinician", async ({
   page,
   model,
 }) => {
-  await startCall(page);
+  await startCall(page, model);
   const menu = await model.calls(
     "press",
     await model.control(/button "More options: Bio-Chemistry Lab"/),
@@ -429,7 +438,7 @@ for (const { code, submit, remove } of [
       code,
     );
     await page.reload();
-    await startCall(page);
+    await startCall(page, model);
 
     // CARE's own labels in this language, on buttons that would act at once.
     await page.evaluate(
@@ -461,7 +470,7 @@ test("does not take a yes that began before the question", async ({
   model,
 }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await reachSave(model);
   await model.hears("okay");
   expect(await model.calls("confirm")).toContain("has not answered yet");
@@ -470,7 +479,7 @@ test("does not take a yes that began before the question", async ({
 
 test("a click on the page withdraws the question", async ({ page, model }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await reachSave(model);
   await page.getByRole("dialog").getByLabel("Name").click();
   await expect(filly(page).getByRole("alert")).toBeHidden();
@@ -489,7 +498,7 @@ test("asks nothing when a page is only opened", async ({
   await expect(
     page.getByRole("link", { name: "View Encounter" }).first(),
   ).toBeVisible();
-  await startCall(page);
+  await startCall(page, model);
   // CARE looks things up with POST here, which must not pass for saving.
   const lookup = page.waitForResponse(/\/observation\/analyse\//, {
     timeout: 15_000,
@@ -505,7 +514,7 @@ test("holds what a button saves, whatever it is called", async ({
   model,
 }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await addToPage(page, "<button>Rebalance</button>", "click");
   await model.calls("look");
   const rebalance = await model.control(/button "Rebalance"/);
@@ -519,6 +528,7 @@ test("holds what a button saves, whatever it is called", async ({
   await expect(button).toHaveAttribute("data-outcome", /^Not saved/);
   expect(saves).toHaveLength(0);
 
+  await model.hears("press it again");
   await model.calls("press", rebalance);
   await model.answers("yes");
   expect(await model.calls("confirm")).toContain("CARE accepted the change");
@@ -531,13 +541,13 @@ test("keeps the question open when the clinician speaks again", async ({
   model,
 }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await addToPage(page, "<button>Rebalance</button>", "click");
   await model.calls("look");
   await model.calls("press", await model.control(/button "Rebalance"/));
   await model.answers("yes");
-  await model.startsTalking();
-  expect(await model.calls("confirm")).toContain("Not done");
+  await model.hears("hold on");
+  expect(await model.calls("confirm")).toContain("not a plain yes");
   expect(saves).toHaveLength(0);
 
   await filly(page).getByRole("button", { name: "Yes" }).click();
@@ -549,7 +559,7 @@ test("holds what a dropdown saves as soon as it is set", async ({
   model,
 }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await addToPage(
     page,
     `<select aria-label="Status"><option>Preparation</option><option>Stopped</option></select>`,
@@ -577,14 +587,17 @@ test("holds a save that comes late, and tells the model", async ({
   model,
 }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await addToPage(page, "<button>Recalculate</button>", "click", 1_000);
   await model.calls("look");
   const button = await model.control(/button "Recalculate"/);
   expect(await model.calls("press", button)).toContain("Pressed");
 
   await expect(filly(page).getByRole("alert")).toContainText("Recalculate");
-  await expect.poll(() => model.told()).toContain("On hold");
+  // It hears of it with the next step, once it is through with this one.
+  await model.decides(["stay_silent"]);
+  await model.asked();
+  expect(model.told()).toContain("On hold");
   expect(saves).toHaveLength(0);
 });
 
@@ -593,7 +606,7 @@ test("never holds what the clinician saves by hand", async ({
   model,
 }) => {
   const saves = await catchSaves(page);
-  await startCall(page);
+  await startCall(page, model);
   await addToPage(page, "<button>Rebalance</button>", "click");
   await model.calls("press", await model.control(/link "Locations"/));
 
@@ -603,7 +616,7 @@ test("never holds what the clinician saves by hand", async ({
 });
 
 test("goes by what CARE's own warnings say", async ({ page, model }) => {
-  await startCall(page);
+  await startCall(page, model);
   await page.evaluate(() =>
     document.querySelector("main")!.insertAdjacentHTML(
       "afterbegin",
@@ -634,7 +647,7 @@ for (const [who, off] of [
 
     test("only the Yes button counts", async ({ page, model }) => {
       const saves = await catchSaves(page);
-      await startCall(page);
+      await startCall(page, model);
       expect(await reachSave(model)).toContain("press Yes on the screen");
       await expect(filly(page).getByRole("alert")).toContainText(
         "Press Yes to go ahead",

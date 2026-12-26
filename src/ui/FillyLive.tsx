@@ -114,17 +114,16 @@ export function FillyLive({ __meta }: { __meta?: PluginMeta }) {
     if (user) void tidy(user.id).catch(() => {});
   }, [user]);
 
-  const plans = isOn && settings?.mode === "plan";
   useEffect(() => {
     const { connection } = navigator as { connection?: { saveData?: boolean } };
-    if (!plans || connection?.saveData) return;
+    if (!isOn || connection?.saveData) return;
     whenIdle(
       () =>
         void import("@/voice/speech")
           .then(({ prepare }) => prepare())
           .catch(() => {}),
     );
-  }, [plans]);
+  }, [isOn]);
 
   const pause = useCallback(() => session.current?.pause(), []);
 

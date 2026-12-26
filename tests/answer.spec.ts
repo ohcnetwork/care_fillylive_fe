@@ -1,8 +1,8 @@
 import { drawn, expect, filly, openLocations, startCall, test } from "./care";
 
-test.beforeEach(async ({ page, facilityId }) => {
+test.beforeEach(async ({ page, model, facilityId }) => {
   await openLocations(page, facilityId);
-  await startCall(page);
+  await startCall(page, model);
 });
 
 test("writes a value large, beside what it is about", async ({
@@ -10,12 +10,10 @@ test("writes a value large, beside what it is about", async ({
   model,
 }) => {
   await model.hears("which form is the lab");
-  expect(
-    await model.calls("answer", {
-      title: "**Room** on this page",
-      near: "Bio-Chemistry Lab",
-    }),
-  ).toBe("Written, and they can see it.");
+  const answer = await model.asks("answer", {
+    title: "**Room** on this page",
+    near: "Bio-Chemistry Lab",
+  });
 
   const card = filly(page).getByRole("status").filter({ hasText: "Room" });
   const value = card.getByText("Room", { exact: true });
@@ -28,25 +26,30 @@ test("writes a value large, beside what it is about", async ({
   const [there, here] = [await lab.boundingBox(), await card.boundingBox()];
   expect(Math.abs(there!.y - here!.y)).toBeLessThan(160);
   // The pen is at the card it has just written.
-  const pen = (await drawn(page, "pen").boundingBox())!;
-  expect(Math.abs(pen.x - here!.x - here!.width)).toBeLessThan(60);
+  await expect
+    .poll(async () => {
+      const pen = (await drawn(page, "pen").boundingBox())!;
+      return Math.abs(pen.x - here!.x - here!.width);
+    })
+    .toBeLessThan(60);
 
-  // What is said with it is on the card already.
-  await model.says("It is a room.");
-  await expect(filly(page).getByText("It is a room.")).toHaveCount(0);
+  // That was all, so the model is not asked for more.
+  await page.waitForTimeout(500);
+  expect(model.isAsked).toBe(false);
 
-  // The next question gets its own answer, and what is said shows again.
+  // The next question gets its own answer.
   await model.hears("how many are there");
-  await model.calls("answer", { title: "**4** locations" });
+  expect(await model.answerTo(answer)).toBe("Written, and they can see it.");
+  await model.decides(["answer", { title: "**4** locations" }]);
   await expect(filly(page).getByText("locations")).toBeVisible();
   await expect(value).toHaveCount(0);
   await model.hears("thanks");
-  await model.says("Which one should I open?");
+  await model.writes("Which one should I open?");
   await expect(filly(page).getByText("Which one should I open?")).toBeVisible();
 });
 
 test("lays out what it was given", async ({ page, model }) => {
-  await model.calls("answer", {
+  await model.asks("answer", {
     title: "**2** waiting",
     lines: [
       { look: "point", text: "Next: Anjali Menon at **17:00**" },
@@ -100,7 +103,7 @@ test("clears the page under it only where it covers something", async ({
 }) => {
   const card = (text: string) =>
     filly(page).getByRole("status").filter({ hasText: text });
-  await model.calls("answer", { title: "**4** locations" });
+  await model.asks("answer", { title: "**4** locations" });
   await expect(card("locations")).toBeVisible();
   await expect(card("locations")).not.toHaveAttribute("data-over");
 
@@ -111,7 +114,7 @@ test("clears the page under it only where it covers something", async ({
     document.body.append(full);
   });
   await model.hears("and how many are free");
-  await model.calls("answer", { title: "**2** are free" });
+  await model.asks("answer", { title: "**2** are free" });
   await expect(card("are free")).toHaveAttribute("data-over");
 });
 
@@ -120,7 +123,11 @@ test("fits on a phone, and writes where there is nothing to point at", async ({
   model,
 }) => {
   await page.setViewportSize({ width: 390, height: 780 });
-  await model.calls("answer", {
+  expect(await model.calls("answer", { title: " " })).toContain(
+    "needs a title or lines",
+  );
+
+  await model.asks("answer", {
     lines: [
       {
         look: "text",
@@ -134,23 +141,4 @@ test("fits on a phone, and writes where there is nothing to point at", async ({
   const { x, width } = (await card.boundingBox())!;
   expect(x).toBeGreaterThanOrEqual(0);
   expect(x + width).toBeLessThanOrEqual(390);
-
-  expect(await model.calls("answer", { title: " " })).toContain(
-    "needs a title or lines",
-  );
-});
-
-test.describe("when nothing is spoken", () => {
-  test.use({ choices: { speaks: false } });
-
-  test("an answer on the screen is the end of it", async ({ page, model }) => {
-    const replies = async () =>
-      (await model.sent()).filter(({ type }) => type === "response.create")
-        .length;
-    await model.calls("look");
-    await expect.poll(replies).toBe(1);
-    await model.calls("answer", { title: "**4** locations" });
-    await page.waitForTimeout(500);
-    expect(await replies()).toBe(1);
-  });
 });
