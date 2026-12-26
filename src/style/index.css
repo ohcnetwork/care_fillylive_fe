@@ -1,0 +1,215 @@
+/*
+ * Injected into CARE's page, so nothing here may reach outside
+ * .care-fillylive-container: the theme is inlined instead of written to :root,
+ * there is no reset (CARE has one), and colours are CARE's own tokens, so
+ * Filly follows its themes.
+ */
+@layer theme, base, components, utilities;
+
+@import "@fontsource/kalam/400.css";
+@import "@fontsource/kalam/700.css";
+@import "@fontsource/chilanka/400.css";
+@import "tailwindcss/theme.css" layer(theme) theme(inline reference);
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline reference {
+  --color-ink: var(--fillylive-ink);
+  --color-words: var(--fillylive-words);
+  --color-rule: var(--fillylive-rule);
+  --color-paper: var(--fillylive-paper);
+  --color-on-ink: var(--fillylive-on-ink, var(--fillylive-paper));
+  --color-destructive: var(--destructive, #dc2626);
+  /* CARE's own focus style, which Filly's box around a button matches. */
+  --color-ring: var(--ring, #059669);
+
+  /* For the settings page, which is one of CARE's own to look at. */
+  --color-background: var(--background, #ffffff);
+  --color-border: var(--border, #e5e5e5);
+  --color-card: var(--card, #ffffff);
+  --color-foreground: var(--foreground, #0a0a0a);
+  --color-input: var(--input, #d4d4d4);
+  --color-muted-foreground: var(--muted-foreground, #404040);
+  --color-primary: var(--primary, #065f46);
+  --color-primary-foreground: var(--primary-foreground, #ecfdf5);
+
+  /* Kalam has no Malayalam. Tamil and Kannada are written in CARE's font. */
+  --font-hand: Kalam, Chilanka, Figtree, sans-serif;
+
+  --radius-md: calc(var(--radius, 0.625rem) - 2px);
+  --radius-lg: var(--radius, 0.625rem);
+  --radius-xl: calc(var(--radius, 0.625rem) + 4px);
+
+  --animate-fillylive-in: fillylive-in 160ms ease-out;
+  --animate-fillylive-rise: fillylive-in 320ms cubic-bezier(0.16, 1, 0.3, 1)
+    backwards;
+  --animate-fillylive-ink: fillylive-ink 450ms ease-out both;
+  --animate-fillylive-write: fillylive-write 300ms linear backwards;
+}
+
+@keyframes fillylive-in {
+  from {
+    opacity: 0;
+    translate: 0 0.5rem;
+  }
+}
+
+@keyframes fillylive-shimmer {
+  from {
+    background-position: 200% 0;
+  }
+}
+
+/* Ink that is being drawn, along the whole length of its line. */
+@keyframes fillylive-ink {
+  from {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 0;
+  }
+}
+
+/* A line that is being written, from where it starts. */
+@keyframes fillylive-write {
+  from {
+    clip-path: inset(-0.5rem 100% -0.5rem -0.5rem);
+  }
+  to {
+    clip-path: inset(-0.5rem -0.5rem -0.5rem -0.5rem);
+  }
+}
+
+/* A drawing that nobody needs any more. */
+@keyframes fillylive-out {
+  to {
+    opacity: 0;
+  }
+}
+
+/* Keeps ink readable on top of anything, without a box behind it. */
+@utility fillylive-halo {
+  --around: var(--fillylive-halo, var(--fillylive-paper));
+  filter: drop-shadow(0 0 1px var(--around))
+    drop-shadow(0 0 1.5px var(--around)) drop-shadow(0 0 2px var(--around));
+}
+
+/* Bare page around writing that has to go over something, without an edge. */
+@utility fillylive-clearing {
+  &::before {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    z-index: -1;
+    border-radius: 20px;
+    background: var(--fillylive-halo, var(--fillylive-paper));
+    filter: blur(7px);
+  }
+}
+
+/* What matters in an answer, gone over with a marker. */
+@utility fillylive-lit {
+  padding-inline: 0.12em;
+  background: linear-gradient(
+    transparent 52%,
+    color-mix(in srgb, currentColor 22%, transparent) 52% 92%,
+    transparent 92%
+  );
+  box-decoration-break: clone;
+}
+
+/* Ink in a colour that was asked for, readable also when that is a light one. */
+@utility fillylive-coloured {
+  --fillylive-words: var(--foreground, #0a0a0a);
+  --fillylive-rule: color-mix(in srgb, var(--fillylive-ink) 35%, transparent);
+  --fillylive-on-ink: #ffffff;
+  @supports (color: contrast-color(red)) {
+    --fillylive-on-ink: contrast-color(var(--fillylive-ink));
+  }
+  @supports (color: color(from red xyz x y z)) and (opacity: sign(1)) {
+    /* White around dark ink, and grey around ink that white would swallow. */
+    --lit: max(0, sign(0.6 - y));
+    --fillylive-halo: color(
+      from var(--fillylive-ink) xyz calc(var(--lit) * 0.9505) var(--lit)
+        calc(var(--lit) * 1.089) / calc(0.5 + var(--lit) * 0.5)
+    );
+  }
+}
+
+/* A light that runs through the words while Filly is at it. */
+@utility fillylive-shimmer {
+  background: linear-gradient(
+      100deg,
+      var(--fillylive-ink) 35%,
+      color-mix(in srgb, var(--fillylive-ink) 45%, var(--fillylive-paper)) 50%,
+      var(--fillylive-ink) 65%
+    )
+    0 / 200% 100%;
+  background-clip: text;
+  color: transparent;
+  @media (prefers-reduced-motion: no-preference) {
+    /* In steps, because the words are painted anew at each one. */
+    animation: fillylive-shimmer 2.4s steps(30) infinite;
+  }
+}
+
+/*
+ * Filly itself and its menu are part of CARE to look at, so they have its
+ * colours. Only what Filly writes on the page is in the pen's.
+ */
+@utility fillylive-care {
+  --fillylive-ink: var(--primary-700, #047857);
+  --fillylive-tint: var(--primary-100, #d1fae5);
+  --fillylive-words: #4b5563;
+  --fillylive-rule: #e5e7eb;
+  --fillylive-paper: var(--card, #ffffff);
+  .dark & {
+    --fillylive-ink: var(--primary-400, #34d399);
+    --fillylive-tint: var(--primary-900, #064e3b);
+    --fillylive-words: #d1d5db;
+    --fillylive-rule: #374151;
+  }
+}
+
+/* Frosted glass, so the page behind Filly's words can still be made out. */
+@utility fillylive-glass {
+  background-color: color-mix(in srgb, var(--fillylive-paper) 85%, transparent);
+  backdrop-filter: blur(16px) saturate(1.5);
+  box-shadow:
+    0 0 0 1px rgb(0 0 0 / 0.08),
+    0 6px 20px rgb(15 23 42 / 0.12);
+}
+
+@layer base {
+  .care-fillylive-container {
+    --fillylive-ink: #1b3fab;
+    --fillylive-words: #12307f;
+    --fillylive-rule: #cfdaf7;
+    --fillylive-paper: #ffffff;
+  }
+
+  .dark .care-fillylive-container {
+    --fillylive-ink: #8fb0ff;
+    --fillylive-words: #dbe4ff;
+    --fillylive-rule: #34415f;
+    --fillylive-paper: #1a2133;
+  }
+
+  .care-fillylive-container *,
+  .care-fillylive-container ::after,
+  .care-fillylive-container ::before {
+    border-color: var(--border, #e5e5e5);
+  }
+
+  .care-fillylive-container button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+@layer utilities {
+  .care-fillylive-container {
+    @tailwind utilities;
+  }
+}
