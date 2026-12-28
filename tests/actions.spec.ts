@@ -218,6 +218,33 @@ test("keeps passwords and codes on the screen", async ({ page, model }) => {
   expect(text).not.toContain("ABCD-1234");
 });
 
+test("keeps a menu open that swaps its options for others", async ({
+  page,
+  model,
+}) => {
+  // Like CARE's filters, it closes when the focus is no longer in it.
+  await page.evaluate(() => {
+    const menu = document.createElement("div");
+    menu.innerHTML = "<button>Ward type</button>";
+    menu.addEventListener("focusin", ({ target }) =>
+      queueMicrotask(() => {
+        if (!menu.contains(target as Node)) menu.remove();
+      }),
+    );
+    menu.addEventListener("click", () => {
+      menu.innerHTML = "<button>Intensive care</button>";
+    });
+    document.querySelector("main")!.prepend(menu);
+  });
+
+  await model.calls("look");
+  const result = await model.calls(
+    "press",
+    await model.control(/button "Ward type"/),
+  );
+  expect(result).toMatch(/button "Intensive care"/);
+});
+
 test("gives up on a button that does nothing", async ({ page, model }) => {
   // CARE's menu comes a little later, and would count as a change.
   await expect(

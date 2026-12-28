@@ -82,6 +82,23 @@ function useHeard({ heard, caption }: View) {
   return caption || heard === checked ? "" : heard;
 }
 
+/** Most answers take a second or two. */
+const SLOW_MS = 5_000;
+
+/** Whether nothing has come back for long: neither their words nor a step. */
+function useSlow({ activity, heard }: View) {
+  const [isSlow, setIsSlow] = useState(false);
+  useEffect(() => {
+    if (activity !== "thinking") return;
+    const timer = setTimeout(() => setIsSlow(true), SLOW_MS);
+    return () => {
+      clearTimeout(timer);
+      setIsSlow(false);
+    };
+  }, [activity, heard]);
+  return isSlow;
+}
+
 /** What Filly is doing, or what it has just understood. */
 function Pill({
   view,
@@ -96,6 +113,7 @@ function Pill({
 }) {
   const { t } = useTranslation();
   const heard = useHeard(view);
+  const isSlow = useSlow(view);
   const { phase, muted, recorded } = view;
   const doing = doingOf(view);
   const words = !isInTheWay && heard && t("fillylive__heard", { words: heard });
@@ -113,7 +131,7 @@ function Pill({
               : "fillylive-shimmer",
         )}
       >
-        {words || t(DOING[doing].status)}
+        {isSlow ? t("fillylive__slow") : words || t(DOING[doing].status)}
       </p>
       {onClear && (
         <SmallButton

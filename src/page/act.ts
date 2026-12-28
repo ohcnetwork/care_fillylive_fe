@@ -46,8 +46,8 @@ export function showFocus(element: HTMLElement) {
   focusOn(element);
 }
 
-/** The whole gesture, because CARE's menus and lists listen to its parts. */
-export function click(element: HTMLElement) {
+/** Presses the mouse button down, and returns how to let it go. */
+export function pressDown(element: HTMLElement) {
   checkUsable(element);
   const { left, top, width, height } = element.getBoundingClientRect();
   const at = {
@@ -77,10 +77,15 @@ export function click(element: HTMLElement) {
   send("mousemove", 0);
   send("pointerdown", 1);
   if (send("mousedown", 1)) focusOn(element);
-  send("pointerup", 0);
-  send("mouseup", 0);
-  send("click", 0);
+  return () => {
+    send("pointerup", 0);
+    send("mouseup", 0);
+    send("click", 0);
+  };
 }
+
+/** The whole gesture, because CARE's menus and lists listen to its parts. */
+export const click = (element: HTMLElement) => pressDown(element)();
 
 export function type(element: Element, text: string) {
   checkUsable(element);

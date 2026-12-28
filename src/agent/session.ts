@@ -281,7 +281,7 @@ export class Session {
 
   #onSpeechEnd() {
     this.#hearing = false;
-    view.set({ activity: "thinking" });
+    view.set({ activity: this.#acting ? "acting" : "thinking" });
     this.#stillHere();
   }
 
@@ -356,6 +356,8 @@ export class Session {
     this.#responding = true;
     this.#needsReply = false;
     clearTimeout(this.#retry);
+    // The step given up just before has set it to listening.
+    view.set({ activity: "thinking" });
   }
 
   async #onReply({ status, calls, text }: Reply) {

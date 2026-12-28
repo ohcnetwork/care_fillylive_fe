@@ -33,6 +33,12 @@
   --color-primary: var(--primary, #065f46);
   --color-primary-foreground: var(--primary-foreground, #ecfdf5);
 
+  --color-muted-background: var(--muted-background, #f5f5f5);
+  --color-soft-background: var(--soft-background, #fafafa);
+  --color-strong-background: var(--strong-background, #e5e5e5);
+  --color-strong-border: var(--strong-border, #d4d4d4);
+  --color-soft-foreground: var(--soft-foreground, #525252);
+
   /* Kalam has no Malayalam. Tamil and Kannada are written in CARE's font. */
   --font-hand: Kalam, Chilanka, Figtree, sans-serif;
 

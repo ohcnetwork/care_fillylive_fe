@@ -341,7 +341,7 @@ test.describe("the recording history", () => {
     await model.decides(["stay_silent"]);
     await page.waitForTimeout(6_000);
     await model.hears("SpO2 97", 1_000);
-    await expect(status(page)).toHaveText("Thinking…");
+    await expect(status(page)).toHaveText(/^(Thinking|Still waiting)/);
     await model.decides(["stay_silent"]);
     await expect(status(page)).toHaveText("Listening");
     await stop(page);
@@ -473,7 +473,7 @@ test.describe("the recording history", () => {
     await model.decides(["stay_silent"]);
     await startCall(page);
     await model.hears("Pulse 84");
-    await expect(status(page)).toHaveText("Thinking…");
+    await expect(status(page)).toHaveText(/^(Thinking|Still waiting)/);
     await page.reload();
     await openHistory(page);
     await expect(recordings(page)).toHaveCount(2);

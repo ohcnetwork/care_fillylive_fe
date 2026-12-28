@@ -404,13 +404,13 @@ export class Tools {
       },
       [STAY_SILENT]: {
         description:
-          "End your turn without speaking. The normal ending once what the clinician asked for shows on the screen, and the right answer to noise or to talk that is not meant for you. Never after a question or a request for a summary. Call it alone, after you have seen the results.",
+          "End your turn without speaking. The normal ending once what the clinician asked for shows on the screen, and the right answer to noise or to talk that is not meant for you. Never after a greeting to you, a question, a request for a summary, or a request you can't do. Call it alone, after you have seen the results.",
         parameters: input(),
         run: () => "Silent.",
       },
       end_call: {
         description:
-          "End this call, only when the clinician says they are done with you. Never because you could not do something. Do not say goodbye.",
+          "End this call, only when the clinician says they are done with you. Never after a greeting: that is how they start. Never because you could not do something. Do not say goodbye.",
         parameters: input(),
         run: () => {
           endCall();

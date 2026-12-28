@@ -4,10 +4,10 @@ import { Problem } from "@/lib/problem";
 import { mentions, quotes, simplify } from "@/lib/text";
 import {
   checkNew,
-  click,
   fill,
   focusOn,
   isListed,
+  pressDown,
   showFocus,
 } from "@/page/act";
 import { isDisabled, isField, isSecret, valueOf } from "@/page/controls";
@@ -508,7 +508,10 @@ export class Gate {
 
     if (!saved) this.#begin(control, control.name);
     this.watcher.onTarget(control.element, "press");
-    click(control.element as HTMLElement);
+    const letGo = pressDown(control.element as HTMLElement);
+    // A menu closes if what was pressed is gone before it notices the focus.
+    await wait(0, signal);
+    letGo();
     return this.#outcome(
       `Pressed ${saidFully(control)}.`,
       control,

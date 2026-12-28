@@ -1,7 +1,7 @@
 import clsx from "clsx";
 import { ChevronDown } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 
 import { view } from "@/agent/view";
 import { KEPT_HOURS } from "@/history/recordings";
@@ -56,11 +56,20 @@ function Group({
   );
 }
 
+/** Keys to press, in the same badge as CARE's own shortcuts. */
+function Keys({ children }: { children: string }) {
+  return (
+    <kbd className="border-strong-border bg-muted-background from-muted-background via-soft-background to-strong-background text-soft-foreground ml-1 inline-flex h-5 items-center rounded-sm border border-b-2 bg-radial-[at_50%_75%] to-90% px-1 align-middle font-[family-name:inherit] text-xs font-medium whitespace-nowrap select-none">
+      {children}
+    </kbd>
+  );
+}
+
 function Switch({
   label,
   note,
   ...props
-}: ComponentProps<"input"> & { label: string; note: string }) {
+}: ComponentProps<"input"> & { label: ReactNode; note: string }) {
   return (
     <label className="flex cursor-pointer items-center justify-between gap-4 py-4 has-disabled:cursor-not-allowed">
       <span>
@@ -259,7 +268,13 @@ export function SettingsPage() {
           onChange={onSwitch("enabled")}
         />
         <Switch
-          label={t("fillylive__shortcut", { keys: TWO_KEYS })}
+          label={
+            <Trans
+              t={t}
+              i18nKey="fillylive__shortcut"
+              components={{ keys: <Keys>{TWO_KEYS}</Keys> }}
+            />
+          }
           note={t("fillylive__shortcut_about")}
           checked={settings.shortcut}
           onChange={onSwitch("shortcut")}

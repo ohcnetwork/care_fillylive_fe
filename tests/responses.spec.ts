@@ -291,10 +291,15 @@ test("goes on filling while the clinician speaks, unless they say stop", async (
   ]);
   expect(await model.last()).toBe("The name is Ward Seven.");
 
+  // It is filling, and not waiting for an answer.
+  const many = Array.from({ length: 5 }, () => fields).flat();
+  id = await model.asks("fill", { fields: many });
+  await model.hears("");
+  await expect(status(page)).toHaveText("Working…");
+  await model.answerTo(id);
+
   // Their words are only known a while after they started speaking.
-  id = await model.asks("fill", {
-    fields: Array.from({ length: 5 }, () => fields).flat(),
-  });
+  id = await model.asks("fill", { fields: many });
   await model.hears("Hold on, that is the wrong location.");
   expect(await model.answerTo(id)).toContain("Stopped part-way");
 });

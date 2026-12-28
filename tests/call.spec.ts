@@ -120,7 +120,7 @@ test("asks again when the model could not answer", async ({ page, model }) => {
   await startCall(page, model);
   const { steps } = model;
   await model.fails();
-  await expect(filly(page).getByRole("status")).toHaveText("Thinking…");
+  await expect(filly(page).getByRole("status")).toHaveText(/^Still waiting/);
   await expect.poll(() => model.steps).toBe(steps + 1);
 
   // What they say in between gets its own reply.
@@ -130,6 +130,21 @@ test("asks again when the model could not answer", async ({ page, model }) => {
   const asked = model.steps;
   await page.waitForTimeout(2_500);
   expect(model.steps).toBe(asked);
+});
+
+test("says so when an answer takes long", async ({ page, model }) => {
+  await startCall(page, model);
+  const status = filly(page).getByRole("status");
+  // Said while the step before it is still waited for.
+  await model.hears("open the devices");
+  await model.asked();
+  await expect(status).toHaveText("“open the devices”");
+  await expect(status).toHaveText(/^Still waiting for an answer/, {
+    timeout: 8_000,
+  });
+
+  await model.writes("Which devices?");
+  await expect(status).toHaveText("Listening");
 });
 
 test("stays silent when the model has nothing to add", async ({

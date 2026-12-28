@@ -1,7 +1,9 @@
 import { useEffect, useRef } from "react";
 
-/** What it listens for: a Mac's signs for Control and Option. */
-export const TWO_KEYS = /Mac/.test(navigator.userAgent) ? "⌃ ⌥" : "Ctrl + Alt";
+/** What it listens for, written the way CARE writes its shortcuts. */
+export const TWO_KEYS = /Mac/.test(navigator.userAgent)
+  ? "⌃ + ⌥"
+  : "CTRL + ALT";
 
 const isOneOfThem = ({ key }: KeyboardEvent) =>
   key === "Control" || key === "Alt";
